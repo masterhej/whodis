@@ -243,6 +243,13 @@ try {
     }
     $hkcu.Dispose()
     if ($failures.Count) { throw "Restoration failed. Backups retained in $work. $failures" }
-    Remove-Item -LiteralPath $work -Recurse -Force
+    for ($attempt = 0; $attempt -lt 20 -and (Test-Path -LiteralPath $work); $attempt++) {
+        try {
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop
+        } catch {
+            if ($attempt -eq 19) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
 }
 Write-Host 'Windows installer regression checks passed.'
