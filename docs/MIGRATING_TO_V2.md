@@ -35,10 +35,11 @@ The v1 `Client`, `LookupResult`, `Render`, and registration batch types remain
 available as compatibility types, but new functionality is added to `Engine`,
 `Report`, and `RenderReport`.
 
-## Report schemas v4 and v5
+## Report schemas v4, v5, and v6
 
-Whodis v2 originally introduced schema v4. Current machine-readable operation
-output uses `schema_version: 5`; the v4 structural changes still apply:
+Whodis v2 originally introduced schema v4, expanded to schema v5, and current
+machine-readable operation output uses `schema_version: 6`; the v4/v5
+structural contracts still apply:
 
 - `Report.subject` replaces the ambiguous query shape. Its kind distinguishes
   registrable domains, general DNS owner names, IPs, prefixes, and ASNs.
@@ -49,16 +50,18 @@ output uses `schema_version: 5`; the v4 structural changes still apply:
   partial results survive a failed provider.
 - `Report.findings` is the canonical aggregate for diagnostic findings; the
   engine does not duplicate those entries inside `diagnosis.findings`.
-- JSON and YAML emit schema-v5 `Report`/`BatchReport` values from the
-  engine path. NDJSON emits one report per line; CSV emits one target per row.
+- JSON and YAML emit schema-v6 `Report`/`BatchReport` values from the
+  engine path. NDJSON emits one report per line; CSV emits one target per row
+  with spreadsheet-formula neutralization.
 
-Schema v5 adds the optional `investigation` section: an explainable stack
-summary, categorized components with evidence and confidence, IP-network
-attribution, manual pivot links, and bounded passive-DNS observations. It also
-adds `OperationInvestigate`, `InvestigationProvider`, and named
-`EnrichmentProvider` extension points. Existing v4 decoders that ignore unknown
-fields can continue unchanged; snapshot replay deliberately accepts saved v4
-reports.
+Schema v6 extends v5 additively with NSEC/NSEC3 local DNSSEC denial proof
+details, RDAP↔DNS DS/CDS consistency, IPv4/IPv6 delegation health, recursive
+SPF lookup trees, DMARC external report authorization, DANE TLSA rollover and
+match records, TLS peer certificate metadata on verification failure plus
+OCSP/SCT signals, RFC 9116 `security.txt`, FCrDNS validation, opt-in Cloud/CDN
+IP-range attribution, and opt-in RPKI route origin and Certificate Transparency
+enrichment sections. Existing v4/v5 decoders that ignore unknown fields can
+continue unchanged; snapshot replay accepts saved v4, v5, and v6 reports.
 
 Newer schema-v5 producers may also include additive component metadata
 (`version`, `parent`, `traits`, `basis`, and `evidence_total`) and an optional
@@ -104,8 +107,10 @@ attribution. Existing registration exit codes retain their meanings.
 
 ## Desktop helper protocol
 
-`whodis-gui-engine` protocol version 5 carries schema-v5 reports. Frontends
-must use the `run` method; the old `lookup` method has been removed. The `hello`
-capabilities include `inspect`, `investigate`, `stack`, `homepage_profile`,
-`related`, and `schema_v5`. This protocol remains a private
-desktop boundary, not a separately supported network API.
+`whodis-gui-engine` protocol version 6 (with v5 negotiation fallback) carries
+schema-v6 reports. Frontends must use the `run` method; the old `lookup` method
+has been removed. The `hello` capabilities include `inspect`, `investigate`,
+`stack`, `homepage_profile`, `related`, `schema_v5`, `schema_v6`,
+`streaming_items`, `snapshots`, `diff`, `check`, `cloud_ranges`, `enrich_rpki`,
+`enrich_ct`, and `privacy_export`. This protocol remains a private desktop
+boundary, not a separately supported network API.

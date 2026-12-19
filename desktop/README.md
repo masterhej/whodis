@@ -4,12 +4,17 @@
 as the `whodis` CLI. The desktop package includes `whodis-gui-engine` as a
 private helper; users do not need to install or run the CLI.
 
-The main window exposes Registration, Inspect, selectable DNS Query, Diagnose,
-and Investigate actions. Resolver comparison, iterative delegation tracing, and
-explicit zone transfer live under Tools. Results open only the relevant
-Overview, Stack, Research, Related, DNS, Compare, Delegation, Services, Findings,
-Contacts, and Raw tabs. The separate batch workspace also supports Investigate
-through the same operation engine and exports CSV, TSV, or JSON.
+The main window is a multi-tab investigation workbench with Back/Forward
+history (`Alt+Left`/`Alt+Right`), an inline DNS Query bar (record type chips,
+custom types, resolver selector, DNSSEC toggle), and a `Ctrl+K` Command
+Palette. It exposes Registration, Inspect, DNS Query, Diagnose, and
+Investigate actions, while resolver comparison, iterative delegation tracing,
+explicit zone transfer, Side-by-Side Tab Comparison, and Snapshots/Diff/Policy
+Check live under Tools. Results open only the relevant Overview, Stack,
+Research, Related, DNS, Compare, Delegation, Services, Findings, Contacts, and
+Raw tabs. The separate streaming batch workspace also supports Investigate,
+live search and status filtering, retry-failed, and privacy-redacted CSV, TSV,
+or JSON exports.
 
 Result and batch tables use wrapped, user-adjustable columns. Widths are saved
 independently for each view, and row heights adapt when a column changes. An
@@ -26,14 +31,16 @@ native Open/Copy action instead of repeated buttons.
 
 Investigate is local by default. Homepage analysis uses one bounded response;
 it does not execute JavaScript, fetch referenced assets, crawl pages, calculate
-browser performance metrics, or assign a score. The Core research-link catalog
-is generated locally, and no listed service receives a domain or IP until the
-user opens its link. Advanced offers Core, All, Off, and individual persistent
-provider choices. Its OTX checkbox is an
-explicit, session-only third-party opt-in and is never restored automatically.
-Harmless related-result, research-link, custom-template, and endpoint
-preferences may be saved; an
-OTX API key is read only from `WHODIS_OTX_API_KEY`.
+browser performance metrics, or assign a score. Cloud/CDN IP range attribution
+is strictly off by default and never fetches in the background; enable it or
+run manual Refresh/Import actions in **Advanced**. The Core research-link
+catalog is generated locally, and no listed service receives a domain or IP
+until the user opens its link. Advanced offers Core, All, Off, and individual
+persistent provider choices. Its OTX, RPKI, and Certificate Transparency
+enrichment checkboxes are explicit, session-only third-party opt-ins and are
+never restored automatically. Harmless related-result, research-link,
+custom-template, and endpoint preferences may be saved; an OTX API key is read
+only from `WHODIS_OTX_API_KEY`.
 
 Whodis Help is available from the Help menu or **F1** even if the private
 engine cannot start. It is a modeless, searchable native window backed by the
@@ -78,21 +85,25 @@ engine build.
 
 The GUI starts `whodis-gui-engine` as a child process. Requests and responses
 are JSON-RPC 2.0 objects separated by newlines over standard input and output;
-diagnostics go only to standard error. Protocol version 5 provides `hello`,
-`parse`, schema-v5 `run`, `cancel`, and `export`, plus asynchronous progress
-notifications. All operations use `run`; the old registration-only bridge was
-removed. The helper is a private implementation detail rather than a second
-public command-line interface.
+diagnostics go only to standard error. Protocol version 6 (with v5 fallback)
+provides `hello`, `parse`, schema-v6 `run`, `cancel`, `export`, streaming item
+notifications (`item`), snapshot/diff/check endpoints, and manual cloud-range
+status/refresh/import actions, plus asynchronous progress notifications. All
+operations use `run`; the old registration-only bridge was removed. The helper
+is a private implementation detail rather than a second public command-line
+interface.
 
 Full HTTP and HTTPS URLs are accepted by the desktop boundary and normalized to
-their hostname. Operation results use public Whodis report schema v5, which
-keeps partial registration, DNS, diagnosis, investigation, findings, and scoped errors. The
-helper retains a small in-memory result cache so the GUI can export without
-repeating network requests. Retry requests replace failed reports inside their
-original batch so successful rows and exports remain complete. Desktop batches
-are capped at 1,000 targets, and the cache is bounded by age, count, and total
-encoded size; use CLI streaming output for larger jobs. Globalping is off until
-the user explicitly checks the third-party remote-probe option.
+their hostname. Operation results use public Whodis report schema v6, which
+keeps partial registration, DNS, diagnosis, investigation, findings, and scoped
+errors. The helper retains a small in-memory result cache so the GUI can export
+(including privacy-redacted exports) without repeating network requests. Retry
+requests replace failed reports inside their original batch so successful rows
+and exports remain complete. Streaming batch notifications keep the table
+responsive during large runs, and the export cache is bounded by age, count,
+and total encoded size; use CLI NDJSON streaming with `--resume` for unbounded
+jobs. Globalping, Cloud/CDN range downloads, and RPKI/CT/OTX enrichers remain
+off until the user explicitly opts in.
 
 ## Release packages
 
