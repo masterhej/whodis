@@ -20,6 +20,8 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QSet>
 #include <QSettings>
 #include <QSplitter>
 #include <QStackedLayout>
@@ -90,6 +92,7 @@ QJsonObject stackPayload(const QTreeWidgetItem *item)
 
 void configureTable(QTableWidget *table, const QStringList &headers)
 {
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setColumnCount(headers.size());
     table->setHorizontalHeaderLabels(headers);
     table->setSelectionBehavior(QAbstractItemView::SelectItems);
@@ -160,6 +163,64 @@ QUrl researchUrl(const QModelIndex &index)
     return url;
 }
 
+QString fieldLabel(QString key)
+{
+    static const QHash<QString, QString> labels{
+        {"dns_names", "SANs"}, {"not_after", "NotAfter"}, {"not_before", "NotBefore"},
+        {"ocsp_stapled", "OCSP stapled"}, {"sct_count", "SCT count"}, {"http3", "Alt-Svc HTTP/3"},
+        {"hsts_max_age", "HSTS max age"}, {"hsts_include_subdomains", "HSTS includeSubDomains"},
+        {"hsts_preload", "HSTS preload"}, {"alt_svc", "Alt-Svc"}, {"starttls", "STARTTLS"},
+        {"mta_sts", "MTA-STS"}, {"mta_sts_policy", "MTA-STS policy"}, {"null_mx", "Null MX"},
+        {"spf", "SPF"}, {"dmarc", "DMARC"}, {"tlsa", "TLSA"}, {"tls_rpt", "TLS-RPT"},
+        {"fcrdns", "FCrDNS"}, {"origin_asn", "Origin ASN"}, {"rpki_status", "RPKI status"},
+        {"ipv6_available", "IPv6 available"}, {"parent_ns", "Parent NS"}, {"soa_serials", "SOA serials"},
+        {"tcp_failures", "TCP failures"}, {"weak_ds_digests", "Weak DS digests"}, {"cds_consistency", "CDS consistency"},
+        {"max_nsec3_iterations", "Max NSEC3 iterations"}, {"excessive_nsec3_iterations", "Excessive NSEC3 iterations"},
+        {"ds_data", "DS data"}, {"key_data", "DNSKEY data"}, {"alpn", "ALPN"}
+    };
+    if (labels.contains(key))
+        return labels.value(key);
+    key.replace('_', ' ');
+    if (!key.isEmpty())
+        key[0] = key.at(0).toUpper();
+    return key;
+}
+}
+
+namespace ReportView {
+QString details(const QJsonValue &value)
+{
+    QStringList lines;
+    if (value.isObject()) {
+        const auto fields = value.toObject();
+        for (auto it = fields.begin(); it != fields.end(); ++it)
+            lines << fieldLabel(it.key()) + " = " + details(it.value());
+    } else if (value.isArray()) {
+        for (const auto &entry : value.toArray())
+            lines << details(entry);
+        return lines.join(!value.toArray().isEmpty() && value.toArray().first().isObject() ? "\n—\n" : ", ");
+    } else {
+        return value.toVariant().toString();
+    }
+    return lines.join('\n');
+}
+
+QJsonArray findings(const QJsonObject &report)
+{
+    auto result = report["findings"].toArray();
+    const auto dns = reportDNS(report);
+    const QList<QJsonObject> sources{report["diagnosis"].toObject(), report["investigation"].toObject(),
+        dns["dnssec_hygiene"].toObject(), dns["delegation_health"].toObject(),
+        report["diagnosis"].toObject()["delegation"].toObject()["delegation_health"].toObject()};
+    for (const auto &source : sources) {
+        for (const auto &finding : source["findings"].toArray()) {
+            if (!result.contains(finding))
+                result.append(finding);
+        }
+    }
+    return result;
+}
+
 QJsonObject reportDNS(const QJsonObject &report)
 {
     QJsonObject dns = report.value(QStringLiteral("dns")).toObject();
@@ -205,12 +266,34 @@ QJsonArray operationRecords(const QJsonObject &dns)
     return records;
 }
 
+}
+
+using namespace ReportView;
+
+namespace {
+QString comparisonQueryKey(const QJsonObject &value)
+{
+    return value.value(QStringLiteral("name")).toString().trimmed().toLower() + QLatin1Char('\0')
+        + value.value(QStringLiteral("type")).toString().trimmed().toUpper() + QLatin1Char('\0')
+        + value.value(QStringLiteral("class")).toString().trimmed().toUpper();
+}
+
 QString comparisonKey(const QJsonObject &value)
 {
     return value.value(QStringLiteral("resolver")).toString() + QLatin1Char('\0')
-        + value.value(QStringLiteral("name")).toString().trimmed().toLower() + QLatin1Char('\0')
-        + value.value(QStringLiteral("type")).toString().trimmed().toUpper() + QLatin1Char('\0')
-        + value.value(QStringLiteral("class")).toString().trimmed().toUpper();
+        + comparisonQueryKey(value);
+}
+
+QString differenceDetails(const QJsonObject &difference)
+{
+    QStringList details;
+    const QString missing = joined(difference.value(QStringLiteral("missing")));
+    const QString extra = joined(difference.value(QStringLiteral("extra")));
+    if (!missing.isEmpty())
+        details.append(QObject::tr("Missing: %1").arg(missing));
+    if (!extra.isEmpty())
+        details.append(QObject::tr("Extra: %1").arg(extra));
+    return details.join(QStringLiteral(" · "));
 }
 
 QString comparisonDetails(const QJsonObject &message)
@@ -501,13 +584,13 @@ ResultWidget::ResultWidget(QWidget *parent)
     m_research->setSelectionMode(QAbstractItemView::ExtendedSelection);
     AdaptiveItemView::configure(m_research, QStringLiteral("result/layout-v1/research"), {3, 7});
 
-    configureTable(m_related, {tr("Hostname"), tr("Observed IP"), tr("First seen"), tr("Last seen"), tr("Now"), tr("Current DNS"), tr("Source")});
-    AdaptiveItemView::configure(m_related, QStringLiteral("result/layout-v1/related"), {4, 3, 3, 3, 2, 4, 2});
+    configureTable(m_related, {tr("Hostname"), tr("Observed IP"), tr("First seen"), tr("Last seen"), tr("Now"), tr("Current DNS"), tr("Source"), tr("ASN"), tr("Record type")});
+    AdaptiveItemView::configure(m_related, QStringLiteral("result/layout-v1/related"), {4, 3, 3, 3, 2, 4, 3, 2, 2});
     m_related->setContextMenuPolicy(Qt::CustomContextMenu);
     configureTable(m_errors, {tr("Operation"), tr("Kind"), tr("Message")});
     AdaptiveItemView::configure(m_errors, QStringLiteral("result/layout-v1/errors"), {2, 2, 7});
-    configureTable(m_contacts, {tr("Role"), tr("Name"), tr("Handle"), tr("Email"), tr("Phone"), tr("Organization")});
-    AdaptiveItemView::configure(m_contacts, QStringLiteral("result/layout-v1/contacts"), {2, 3, 2, 4, 3, 4});
+    configureTable(m_contacts, {tr("Role"), tr("Name"), tr("Handle"), tr("Email"), tr("Phone"), tr("Organization"), tr("Address"), tr("Public IDs")});
+    AdaptiveItemView::configure(m_contacts, QStringLiteral("result/layout-v1/contacts"), {2, 3, 2, 4, 3, 4, 4, 3});
 
     QFont detailTitleFont = m_stackDetailTitle->font();
     detailTitleFont.setBold(true);
@@ -557,6 +640,7 @@ ResultWidget::ResultWidget(QWidget *parent)
     rawLayout->setContentsMargins(0, 0, 0, 0);
     rawLayout->addWidget(m_rawSource);
     rawLayout->addWidget(m_rawText);
+    m_rawText->setObjectName("rawText");
     m_rawText->setReadOnly(true);
     m_rawText->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     m_rawText->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -619,15 +703,32 @@ ResultWidget::ResultWidget(QWidget *parent)
     connect(m_tabs, &QTabWidget::currentChanged, this,
             [this] { emit selectionAvailabilityChanged(); });
 
+    m_reportPage = new QWidget(this);
+    auto *page = new QVBoxLayout(m_reportPage);
+    page->setContentsMargins(0, 0, 0, 0);
+    page->addWidget(m_tabs, 1);
+    m_findingEvidence = new QPlainTextEdit(m_reportPage);
+    m_findingEvidence->setObjectName("findingEvidence");
+    m_findingEvidence->setReadOnly(true);
+    m_findingEvidence->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    connect(m_findingEvidence, &QPlainTextEdit::copyAvailable, this, &ResultWidget::selectionAvailabilityChanged);
+    m_findingEvidence->setMaximumHeight(130);
+    m_findingEvidence->hide();
+    page->addWidget(m_findingEvidence);
+    connect(m_findings, &QTableWidget::cellClicked, this, &ResultWidget::activateFinding);
+    connect(m_findings, &QTableWidget::cellActivated, this, &ResultWidget::activateFinding);
+    connect(m_tabs, &QTabWidget::currentChanged, m_findingEvidence, &QWidget::hide);
     auto *stack = new QStackedLayout(this);
     stack->addWidget(m_emptyLabel);
-    stack->addWidget(m_tabs);
+    stack->addWidget(m_reportPage);
     stack->setCurrentWidget(m_emptyLabel);
 }
 
 void ResultWidget::clearResult()
 {
     m_item = {};
+    m_findingEvidence->hide();
+    m_findingEvidence->clear();
     m_overview->clear();
     m_dns->setRowCount(0);
     m_compare->setRowCount(0);
@@ -670,7 +771,7 @@ void ResultWidget::setItem(const QJsonObject &item)
     m_tabs->setCurrentWidget(m_overview);
     refreshViews();
     if (auto *stack = qobject_cast<QStackedLayout *>(layout()))
-        stack->setCurrentWidget(m_tabs);
+        stack->setCurrentWidget(m_reportPage);
 }
 
 void ResultWidget::setReportItem(const QJsonObject &item)
@@ -728,7 +829,7 @@ void ResultWidget::setReportItem(const QJsonObject &item)
         m_tabs->setCurrentWidget(m_overview);
     refreshViews();
     if (auto *stack = qobject_cast<QStackedLayout *>(layout()))
-        stack->setCurrentWidget(m_tabs);
+        stack->setCurrentWidget(m_reportPage);
 }
 
 void ResultWidget::showDNSTab()
@@ -784,6 +885,8 @@ QString ResultWidget::selectionText() const
         const QTextCursor cursor = m_rawText->textCursor();
         return cursor.hasSelection() ? cursor.selectedText().replace(QChar::ParagraphSeparator, QLatin1Char('\n')) : QString();
     }
+    if (focus == m_findingEvidence)
+        return m_findingEvidence->textCursor().selectedText().replace(QChar::ParagraphSeparator, '\n');
     return selectedItemViewText(currentSelectionView());
 }
 
@@ -794,10 +897,77 @@ bool ResultWidget::hasSelection() const
         if (focus == label)
             return !label->text().isEmpty();
     }
+    if (focus == m_findingEvidence)
+        return m_findingEvidence->textCursor().hasSelection();
     if (focus && (focus == m_rawText || m_rawText->isAncestorOf(focus)))
         return m_rawText->textCursor().hasSelection();
     const QAbstractItemView *view = currentSelectionView();
     return view && view->selectionModel() && !view->selectionModel()->selectedIndexes().isEmpty();
+}
+
+namespace {
+QString pivotToken(QString token)
+{
+    static const QRegularExpression prefix(R"(^[+?~-]?(?:include|ip4|ip6|a|mx|mailto|dns):)",
+                                           QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression port(R"(^\d{1,5}$)");
+    static const QRegularExpression mask(R"(/\d{1,3}$)");
+    if (token.contains("://"))
+        return QUrl(token, QUrl::StrictMode).host();
+    token.remove(prefix);
+    if (token.contains('@'))
+        token = token.section('@', -1);
+    token.remove(mask);
+    if (token.count(':') == 1 && port.match(token.section(':', 1)).hasMatch())
+        token = token.section(':', 0, 0);
+    if (token.startsWith("*."))
+        token.remove(0, 2);
+    if (token.endsWith('.'))
+        token.chop(1);
+    return token;
+}
+
+bool isPivotTarget(const QString &token)
+{
+    static const QRegularExpression host(
+        R"(^(?:[\p{L}\p{N}_](?:[\p{L}\p{N}_-]{0,61}[\p{L}\p{N}_])?\.)+(?:\p{L}{2,63}|xn--[a-z0-9-]{1,59})$)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression asn(R"(^AS\d+$)", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression ipv4(R"(^(?:\d{1,3}\.){3}\d{1,3}$)");
+    // Report keys and finding IDs can look like hostnames in structured evidence.
+    static const QRegularExpression metadata(
+        R"(^(?:security\.txt|ct\.history|delegation\.lame|change\.completeness|)"
+        R"(dns\.(?:available|compare|delegation|dnssec|inventory|nameservers|query|remote|tlsa|trace|transfer)|)"
+        R"(mail\.(?:smtp|null_mx|dmarc\.(?:alignment|external|invalid|missing|policy)|spf\.analysis|mta_sts\.(?:mx|policy))|)"
+        R"(network\.(?:reachability|rpki\.invalid)|)"
+        R"(registration\.(?:available|expiration)|tls\.(?:expiry|expiration|caa\.mismatch)|)"
+        R"(web\.(?:http|tls|accessibility\.(?:forms|images|language)|delivery\.(?:assets|compression|html_minification|third_party)|)"
+        R"(homepage\.(?:html|response)|security\.(?:headers|transport)|security_txt\.expired|seo\.(?:indexing|metadata)))$)",
+        QRegularExpression::CaseInsensitiveOption);
+    if (token.contains(':'))
+        return QUrl("http://[" + token + "]", QUrl::StrictMode).isValid();
+    if (ipv4.match(token).hasMatch())
+        return QUrl("http://" + token, QUrl::StrictMode).host() == token;
+    return asn.match(token).hasMatch() || (host.match(token).hasMatch() && !metadata.match(token).hasMatch());
+}
+
+QStringList pivotTargets(const QString &text, bool handle, bool asn)
+{
+    if (handle && !text.trimmed().isEmpty())
+        return {text.trimmed()};
+    if (asn && text.toUInt())
+        return {"AS" + text.trimmed()};
+    static const QRegularExpression separators(R"([\s,;=()\[\]"<>]+)");
+    QStringList targets;
+    for (const auto &part : text.split(separators, Qt::SkipEmptyParts)) {
+        const auto token = pivotToken(part);
+        if (isPivotTarget(token) && !targets.contains(token, Qt::CaseInsensitive))
+            targets.append(token);
+        if (targets.size() == 12)
+            break;
+    }
+    return targets;
+}
 }
 
 void ResultWidget::showItemContextMenu(QAbstractItemView *view, const QPoint &position)
@@ -838,6 +1008,25 @@ void ResultWidget::showItemContextMenu(QAbstractItemView *view, const QPoint &po
             if (guard)
                 emit guard->investigateRequested(hostname);
         });
+    }
+    const auto label = clicked.siblingAtColumn(0).data().toString();
+    const bool handle = (view == m_contacts && clicked.column() == 2)
+        || (view == m_overview && clicked.column() == 1 && label == tr("Handle"));
+    const bool asn = (view == m_overview && clicked.column() == 1 && label == "ASN")
+        || (view == m_evidence && clicked.column() == 3 && clicked.siblingAtColumn(2).data() == "Origin ASN")
+        || (view == m_related && clicked.column() == 7);
+    const auto targets = pivotTargets(clicked.data().toString(), handle, asn);
+    auto *group = targets.size() > 1 ? menu->addMenu(tr("Pivot…")) : nullptr;
+    for (const auto &target : targets) {
+        QMenu *pivots = group ? group->addMenu(target) : menu;
+        const auto addPivot = [this, pivots, target](const QString &text, const QString &operation) {
+            pivots->addAction(text, this, [this, target, operation] { emit pivotRequested(target, operation); });
+        };
+        addPivot(tr("Lookup in New Tab"), "registration");
+        addPivot(tr("Inspect in New Tab"), "inspect");
+        addPivot(tr("Diagnose in New Tab"), "diagnose");
+        addPivot(tr("Investigate in New Tab"), "investigate");
+        addPivot(tr("DNS Query in New Tab"), "dns.query");
     }
     if (!selected.isEmpty()) {
         if (!menu->actions().isEmpty())
@@ -918,6 +1107,12 @@ void ResultWidget::populateOverview(const QJsonObject &result)
     addValue(registration, tr("Unicode name"), object.value(QStringLiteral("unicode_name")).toString());
     addValue(registration, tr("Handle"), object.value(QStringLiteral("handle")).toString());
     addValue(registration, tr("Registrar"), object.value(QStringLiteral("registrar")).toString());
+    addValue(registration, tr("Registrar IANA ID"), details(object["registrar_iana_id"]));
+    addValue(registration, tr("Redactions"), details(object["redactions"]));
+    addValue(registration, tr("RDAP secure DNS"), details(object["secure_dns"]));
+    addValue(registration, tr("Parent links"), joined(object["parent_links"]));
+    for (const auto &field : {"start_address", "end_address", "country", "asn_type"})
+        addValue(registration, fieldLabel(field), details(object[field]));
     addValue(registration, tr("Registry"), object.value(QStringLiteral("registry")).toString());
     addValue(registration, tr("Status"), joined(object.value(QStringLiteral("status"))));
     addValue(registration, QStringLiteral("DNSSEC"), object.value(QStringLiteral("dnssec")).toString());
@@ -1123,9 +1318,17 @@ void ResultWidget::populateDNS(const QJsonObject &result)
 
 void ResultWidget::populateReportDNS(const QJsonObject &report)
 {
+    const auto dns = reportDNS(report);
+    auto hygiene = dns["dnssec_hygiene"].toObject();
+    hygiene.remove("findings");
+    if (!hygiene.isEmpty()) {
+        auto *group = addGroup(m_overview, tr("DNSSEC hygiene"));
+        for (auto it = hygiene.constBegin(); it != hygiene.constEnd(); ++it)
+            addValue(group, fieldLabel(it.key()), details(it.value()));
+    }
     m_dns->setSortingEnabled(false);
     m_dns->setRowCount(0);
-    const QJsonArray records = operationRecords(reportDNS(report));
+    const QJsonArray records = operationRecords(dns);
     m_dns->setRowCount(records.size());
     for (int row = 0; row < records.size(); ++row) {
         const QJsonObject record = records.at(row).toObject();
@@ -1145,7 +1348,8 @@ void ResultWidget::populateCompare(const QJsonObject &report)
     m_compare->setRowCount(0);
     const QJsonObject dns = reportDNS(report);
     const QJsonArray differences = dns.value(QStringLiteral("differences")).toArray();
-    if (dns.value(QStringLiteral("mode")).toString() != QStringLiteral("compare") && differences.isEmpty()) {
+    if (dns.value(QStringLiteral("mode")).toString() != QStringLiteral("compare") && differences.isEmpty()
+        && !dns.contains("consensus_groups") && !dns.contains("consensus_split")) {
         m_compare->setSortingEnabled(true);
         return;
     }
@@ -1169,7 +1373,18 @@ void ResultWidget::populateCompare(const QJsonObject &report)
         m_compare->setItem(row, 3, new QTableWidgetItem(details));
     };
 
-    for (const QJsonValue &value : dns.value(QStringLiteral("messages")).toArray()) {
+    const QJsonArray messages = dns.value(QStringLiteral("messages")).toArray();
+    QHash<QString, QSet<QString>> usableResolversByQuery;
+    for (int index = 0; index < messages.size(); ++index) {
+        const QJsonObject message = messages.at(index).toObject();
+        if (!message.value(QStringLiteral("error")).toString().trimmed().isEmpty())
+            continue;
+        const QString resolver = message.value(QStringLiteral("resolver")).toString().trimmed();
+        usableResolversByQuery[comparisonQueryKey(message)].insert(
+            resolver.isEmpty() ? QStringLiteral("#%1").arg(index) : resolver);
+    }
+
+    for (const QJsonValue &value : messages) {
         const QJsonObject message = value.toObject();
         const QString resolver = message.value(QStringLiteral("resolver")).toString();
         const QString query = (message.value(QStringLiteral("name")).toString() + QLatin1Char(' ')
@@ -1181,37 +1396,32 @@ void ResultWidget::populateCompare(const QJsonObject &report)
         if (!error.isEmpty()) {
             addRow(query, resolver, tr("Failed"), error);
         } else if (!difference.isEmpty()) {
-            QStringList details;
-            const QString missing = joined(difference.value(QStringLiteral("missing")));
-            const QString extra = joined(difference.value(QStringLiteral("extra")));
-            if (!missing.isEmpty())
-                details.append(tr("Missing: %1").arg(missing));
-            if (!extra.isEmpty())
-                details.append(tr("Extra: %1").arg(extra));
-            addRow(query, resolver, tr("Different"), details.join(QStringLiteral(" · ")));
-        } else {
+            addRow(query, resolver, tr("Different"), differenceDetails(difference));
+        } else if (usableResolversByQuery.value(comparisonQueryKey(message)).size() >= 2) {
             addRow(query, resolver, tr("Agrees"), comparisonDetails(message));
+        } else {
+            addRow(query, resolver, tr("Single response"), comparisonDetails(message));
         }
     }
 
     const auto addUnmatchedDifference = [&addRow](const QJsonObject &difference) {
         const QString query = (difference.value(QStringLiteral("name")).toString() + QLatin1Char(' ')
                                + difference.value(QStringLiteral("type")).toString()).trimmed();
-        QStringList details;
-        const QString missing = joined(difference.value(QStringLiteral("missing")));
-        const QString extra = joined(difference.value(QStringLiteral("extra")));
-        if (!missing.isEmpty())
-            details.append(QObject::tr("Missing: %1").arg(missing));
-        if (!extra.isEmpty())
-            details.append(QObject::tr("Extra: %1").arg(extra));
-        addRow(query, difference.value(QStringLiteral("resolver")).toString(), QObject::tr("Different"), details.join(QStringLiteral(" · ")));
+        addRow(query, difference.value(QStringLiteral("resolver")).toString(), QObject::tr("Different"), differenceDetails(difference));
     };
     for (const QJsonObject &difference : differencesByQuery)
         addUnmatchedDifference(difference);
     for (const QJsonObject &difference : legacyDifferencesByResolver)
         addUnmatchedDifference(difference);
+    for (const auto &value : dns["consensus_groups"].toArray()) {
+        const auto group = value.toObject();
+        addRow(group["name"].toString() + " " + group["type"].toString(), joined(group["resolvers"]),
+               group["selected"].toBool() ? tr("Selected consensus") : tr("Consensus group"), details(group["answers"]));
+    }
+    if (dns.contains("consensus_split") || dns.contains("consensus_answers"))
+        addRow(tr("Consensus"), {}, dns["consensus_split"].toBool() ? tr("Split") : tr("United"), details(dns["consensus_answers"]));
     if (m_compare->rowCount() == 0)
-        addRow({}, tr("All resolvers"), tr("Agrees"), tr("Resolvers agree after TTL and answer-order normalization."));
+        addRow({}, tr("All resolvers"), tr("No comparable responses"), tr("At least two successful resolver responses are required to compare answers."));
     m_compare->setSortingEnabled(true);
 }
 
@@ -1233,6 +1443,19 @@ void ResultWidget::populateDelegation(const QJsonObject &report)
         m_delegation->setItem(row, 4, new QTableWidgetItem(joined(hop.value(QStringLiteral("nameservers")))));
         m_delegation->setItem(row, 5, new QTableWidgetItem(joined(hop.value(QStringLiteral("addresses")))));
     }
+    auto health = delegation.value("delegation_health").toObject(reportDNS(report)["delegation_health"].toObject());
+    health.remove("findings");
+    if (!health.isEmpty()) {
+        const int row = m_delegation->rowCount();
+        m_delegation->insertRow(row);
+        auto summary = health;
+        for (const auto *key : {"zone", "lame_servers", "child_ns", "addresses"})
+            summary.remove(key);
+        const QStringList fields{tr("Health"), health["zone"].toString(), joined(health["lame_servers"]),
+                                 details(summary), joined(health["child_ns"]), details(health["addresses"])};
+        for (int col = 0; col < fields.size(); ++col)
+            m_delegation->setItem(row, col, new QTableWidgetItem(fields.at(col)));
+    }
     m_delegation->setSortingEnabled(true);
 }
 
@@ -1249,11 +1472,21 @@ void ResultWidget::populateServices(const QJsonObject &report)
         m_services->setItem(row, 2, new QTableWidgetItem(result));
         m_services->setItem(row, 3, new QTableWidgetItem(details));
     };
-    for (const QJsonValue &value : reportDNS(report).value(QStringLiteral("remote")).toArray()) {
+    const auto policies = diagnosis["policies"].toObject();
+    for (auto it = policies.begin(); it != policies.end(); ++it)
+        addRow(fieldLabel(it.key()), diagnosis["domain"].toString(), tr("Published"), details(it.value()));
+    for (const auto &key : {"spf", "dmarc", "tlsa", "null_mx", "mta_sts"}) {
+        if (diagnosis.contains(key))
+            addRow(fieldLabel(key), diagnosis["domain"].toString(), tr("Analysis"), details(diagnosis[key]));
+    }
+    auto probes = reportDNS(report)["remote"].toArray();
+    for (const auto &remote : diagnosis["remote_probes"].toArray())
+        probes.append(remote);
+    for (const QJsonValue &value : probes) {
         const QJsonObject probe = value.toObject();
         addRow(tr("Globalping"), probe.value(QStringLiteral("location")).toString(),
                probe.value(QStringLiteral("error")).toString(probe.value(QStringLiteral("status")).toString()),
-               probe.value(QStringLiteral("resolver")).toString());
+               details(probe));
     }
     for (const QJsonValue &value : diagnosis.value(QStringLiteral("reachability")).toArray()) {
         const QJsonObject probe = value.toObject();
@@ -1265,19 +1498,19 @@ void ResultWidget::populateServices(const QJsonObject &report)
         const QJsonObject probe = value.toObject();
         addRow(QStringLiteral("HTTP"), probe.value(QStringLiteral("url")).toString(),
                probe.value(QStringLiteral("error")).toString(QString::number(probe.value(QStringLiteral("status")).toInt())),
-               probe.value(QStringLiteral("final_url")).toString());
+               details(probe));
     }
     for (const QJsonValue &value : diagnosis.value(QStringLiteral("tls")).toArray()) {
         const QJsonObject probe = value.toObject();
         addRow(QStringLiteral("TLS"), probe.value(QStringLiteral("server_name")).toString(),
                probe.value(QStringLiteral("verified")).toBool() ? tr("Verified") : tr("Failed"),
-               probe.value(QStringLiteral("version")).toString() + QStringLiteral(" ") + probe.value(QStringLiteral("alpn")).toString());
+               details(probe));
     }
     for (const QJsonValue &value : diagnosis.value(QStringLiteral("mail")).toArray()) {
         const QJsonObject probe = value.toObject();
         addRow(QStringLiteral("SMTP"), probe.value(QStringLiteral("host")).toString(),
                probe.value(QStringLiteral("reachable")).toBool() ? tr("Reachable") : tr("Failed"),
-               probe.value(QStringLiteral("starttls")).toBool() ? QStringLiteral("STARTTLS") : probe.value(QStringLiteral("error")).toString());
+               details(probe));
     }
     for (const QJsonValue &value : diagnosis.value(QStringLiteral("services")).toArray()) {
         const QJsonObject probe = value.toObject();
@@ -1369,7 +1602,12 @@ void ResultWidget::populateInvestigation(const QJsonObject &report)
         m_related->setItem(row, 3, new QTableWidgetItem(observation.value(QStringLiteral("last_seen")).toString()));
         m_related->setItem(row, 4, new QTableWidgetItem(observation.value(QStringLiteral("current")).toString().toUpper()));
         m_related->setItem(row, 5, new QTableWidgetItem(joined(observation.value(QStringLiteral("current_values")))));
-        m_related->setItem(row, 6, new QTableWidgetItem(observation.value(QStringLiteral("provider")).toString()));
+        QStringList sources{observation["provider"].toString().trimmed(), observation["source"].toString().trimmed()};
+        sources.removeAll({});
+        sources.removeDuplicates();
+        m_related->setItem(row, 6, new QTableWidgetItem(sources.join(" · ")));
+        m_related->setItem(row, 7, new QTableWidgetItem(details(observation["asn"])));
+        m_related->setItem(row, 8, new QTableWidgetItem(observation["record_type"].toString()));
     }
     const int total = investigation.value(QStringLiteral("related_total")).toInt(related.size());
     m_tabs->setTabToolTip(m_tabs->indexOf(m_related), total > related.size()
@@ -1453,6 +1691,9 @@ void ResultWidget::showStackDetails(QTreeWidgetItem *item)
         addEvidence(payload.value(QStringLiteral("source")).toString(), address, QStringLiteral("PTR"), joined(payload.value(QStringLiteral("ptr"))));
         addEvidence(payload.value(QStringLiteral("source")).toString(), address, QStringLiteral("CIDR"), joined(payload.value(QStringLiteral("cidr"))));
         addEvidence(payload.value(QStringLiteral("source")).toString(), address, tr("Country"), payload.value(QStringLiteral("country")).toString());
+        for (const auto &key : {"fcrdns", "cloud_provider", "cloud_service", "cloud_region", "cloud_prefix",
+                                "cloud_source", "origin_asn", "origin_source", "rpki_status"})
+            addEvidence(payload["source"].toString(), address, fieldLabel(key), details(payload[key]));
     } else if (kind == QStringLiteral("warning")) {
         m_stackDetailTitle->setText(tr("Note"));
         m_stackDetailSummary->setText(payload.value(QStringLiteral("message")).toString());
@@ -1501,6 +1742,12 @@ void ResultWidget::populateResearch(const QJsonObject &report)
         }
     };
 
+    const auto security = investigation["security_txt"].toObject();
+    if (!security.isEmpty()) {
+        auto *group = addGroup(m_research, "security.txt");
+        for (auto it = security.begin(); it != security.end(); ++it)
+            addValue(group, fieldLabel(it.key()), details(it.value()));
+    }
     appendLinks(investigation.value(QStringLiteral("links")).toArray());
     for (const QJsonValue &value : investigation.value(QStringLiteral("networks")).toArray())
         appendLinks(value.toObject().value(QStringLiteral("links")).toArray());
@@ -1535,15 +1782,12 @@ void ResultWidget::refreshViews()
 void ResultWidget::populateFindings(const QJsonObject &report)
 {
     m_findings->setSortingEnabled(false);
-    QJsonArray findings = report.value(QStringLiteral("findings")).toArray();
-    for (const QJsonValue &finding : report.value(QStringLiteral("diagnosis")).toObject().value(QStringLiteral("findings")).toArray()) {
-        if (!findings.contains(finding))
-            findings.append(finding);
-    }
+    const auto findings = ReportView::findings(report);
     m_findings->setRowCount(findings.size());
     for (int row = 0; row < findings.size(); ++row) {
         const QJsonObject finding = findings.at(row).toObject();
         m_findings->setItem(row, 0, new QTableWidgetItem(finding.value(QStringLiteral("severity")).toString().toUpper()));
+        m_findings->item(row, 0)->setData(Qt::UserRole, finding);
         m_findings->setItem(row, 1, new QTableWidgetItem(finding.value(QStringLiteral("title")).toString()));
         m_findings->setItem(row, 2, new QTableWidgetItem(finding.value(QStringLiteral("summary")).toString()));
     }
@@ -1568,7 +1812,11 @@ void ResultWidget::populateContacts(const QJsonObject &result)
 {
     m_contacts->setSortingEnabled(false);
     m_contacts->setRowCount(0);
-    const QJsonArray entities = result.value(QStringLiteral("object")).toObject().value(QStringLiteral("entities")).toArray();
+    QJsonArray entities = result.value(QStringLiteral("object")).toObject().value(QStringLiteral("entities")).toArray();
+    for (int i = 0; i < entities.size(); ++i) {
+        for (const auto &child : entities.at(i).toObject()["entities"].toArray())
+            entities.append(child);
+    }
     m_contacts->setRowCount(entities.size());
     for (int row = 0; row < entities.size(); ++row) {
         const QJsonObject entity = entities.at(row).toObject();
@@ -1577,9 +1825,19 @@ void ResultWidget::populateContacts(const QJsonObject &result)
         m_contacts->setItem(row, 2, new QTableWidgetItem(entity.value(QStringLiteral("handle")).toString()));
         m_contacts->setItem(row, 3, new QTableWidgetItem(entity.value(QStringLiteral("email")).toString()));
         m_contacts->setItem(row, 4, new QTableWidgetItem(entity.value(QStringLiteral("phone")).toString()));
+        m_contacts->setItem(row, 6, new QTableWidgetItem(joined(entity["address"])));
+        m_contacts->setItem(row, 7, new QTableWidgetItem(details(entity["public_ids"])));
         m_contacts->setItem(row, 5, new QTableWidgetItem(entity.value(QStringLiteral("organization")).toString()));
     }
     m_contacts->setSortingEnabled(true);
+}
+
+void ResultWidget::setRawSources(const QJsonArray &sources)
+{
+    m_item["raw_sources"] = sources;
+    m_item["raw_omitted"] = false;
+    populateRaw(sources);
+    m_tabs->setTabVisible(m_tabs->indexOf(m_rawPage), !sources.isEmpty());
 }
 
 void ResultWidget::populateRaw(const QJsonArray &sources)
@@ -1592,4 +1850,36 @@ void ResultWidget::populateRaw(const QJsonArray &sources)
         m_rawSource->addItem(label, source.value(QStringLiteral("content")).toString());
     }
     m_rawText->setPlainText(m_rawSource->count() > 0 ? m_rawSource->itemData(0).toString() : QString());
+}
+
+void ResultWidget::activateFinding(int row)
+{
+    const auto *item = m_findings->item(row, 0);
+    if (!item)
+        return;
+    const auto finding = item->data(Qt::UserRole).toJsonObject();
+    const auto refs = joined(finding["evidence_refs"]);
+    const auto section = (finding["id"].toString() + " " + refs + " " + finding["title"].toString()).toLower();
+    const QList<QPair<QString, QWidget *>> routes{
+        {"delegation|glue|lame", m_delegation}, {"compare|consensus", m_compare},
+        {"security[_.]txt|research", m_researchPage}, {"related|ct[.]history|certificate.transparency", m_related},
+        {"rpki|cloud|stack|investigation|fcrdns", m_stackPage}, {"contact|abuse", m_contacts},
+        {"mail|tls|http|web|spf|dmarc|reachability|service|smtp|remote", m_services},
+        {"dnssec[.]|dnssec_hygiene", m_overview}, {"dns|caa|nameserver", m_dns}, {"network", m_stackPage}
+    };
+    QWidget *destination = m_overview;
+    for (const auto &route : routes) {
+        if (section.contains(QRegularExpression(route.first)) && m_tabs->isTabVisible(m_tabs->indexOf(route.second))) {
+            destination = route.second;
+            break;
+        }
+    }
+    m_tabs->setCurrentWidget(destination);
+    QStringList lines{tr("Evidence — %1").arg(finding["title"].toString()), finding["subject"].toString(),
+                      refs, details(finding["evidence"])};
+    lines.removeAll({});
+    if (lines.size() == 1)
+        lines.append(finding["summary"].toString());
+    m_findingEvidence->setPlainText(lines.join('\n'));
+    m_findingEvidence->show();
 }

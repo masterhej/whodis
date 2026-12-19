@@ -8,13 +8,17 @@
 
 #include <functional>
 
+class BatchFilterProxyModel;
+class BatchTableModel;
 class EngineClient;
+class QCheckBox;
 class QComboBox;
+class QLineEdit;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QSpinBox;
-class QTableWidget;
+class QTableView;
 class ResultWidget;
 
 class BatchWindow final : public QMainWindow
@@ -37,6 +41,7 @@ private slots:
     void handleResponse(const QString &id, const QString &method, const QJsonValue &result);
     void handleFailure(const QString &id, const QString &method, const QString &message);
     void handleProgress(const QJsonObject &progress);
+    void handleItem(const QJsonObject &notification);
     void showSelectedResult();
 
 private:
@@ -45,10 +50,17 @@ private:
     void beginLookup(const QStringList &targets);
     void beginRetry(const QStringList &targets, const QVector<int> &indexes);
     void updateRow(int index, const QJsonObject &item);
-    int rowForIndex(int index) const;
+    int selectedItemIndex() const;
+    void selectItemIndex(int index);
+    void requestRawIfNeeded(int index);
     void finishLookup(bool canceled, const QString &error = {});
     void setBusy(bool busy);
     void showExportError(const QString &message);
+
+    struct PendingRawRequest {
+        QString token;
+        int index = -1;
+    };
 
     QPointer<EngineClient> m_engine;
     QPlainTextEdit *m_targets;
@@ -58,13 +70,19 @@ private:
     QPushButton *m_cancel;
     QPushButton *m_retry;
     QPushButton *m_export;
+    QLineEdit *m_search;
+    QComboBox *m_statusFilter;
+    QCheckBox *m_privacyRedact;
     QProgressBar *m_progress;
-    QTableWidget *m_table;
+    BatchTableModel *m_model;
+    BatchFilterProxyModel *m_proxy;
+    QTableView *m_table;
     ResultWidget *m_result;
-    QVector<QJsonObject> m_items;
     QString m_activeRequest;
     QString m_token;
+    QVector<int> m_activeReplaceIndexes;
     QHash<QString, QString> m_pendingExports;
+    QHash<QString, PendingRawRequest> m_pendingRawRequests;
     QString m_resultMode;
     std::function<QJsonObject()> m_currentOptions;
     bool m_cancelRequested = false;

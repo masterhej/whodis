@@ -18,6 +18,13 @@ class QTabWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
 
+namespace ReportView {
+QString details(const QJsonValue &value);
+QJsonObject reportDNS(const QJsonObject &report);
+QJsonArray operationRecords(const QJsonObject &dns);
+QJsonArray findings(const QJsonObject &report);
+}
+
 class ResultWidget final : public QWidget
 {
     Q_OBJECT
@@ -30,6 +37,7 @@ public:
     void setReportItem(const QJsonObject &item);
     void setInvestigationLinkProviders(const QJsonArray &providers);
     void showDNSTab();
+    void setRawSources(const QJsonArray &sources);
     QString fullResultText() const;
     QString selectionText() const;
     bool hasSelection() const;
@@ -40,6 +48,7 @@ public:
     int relatedRowCount() const;
 
 signals:
+    void pivotRequested(const QString &target, const QString &operation);
     void investigateRequested(const QString &target);
     void selectionAvailabilityChanged();
 
@@ -51,6 +60,7 @@ private:
     void populateCompare(const QJsonObject &report);
     void populateDelegation(const QJsonObject &report);
     void populateServices(const QJsonObject &report);
+    void activateFinding(int row);
     void populateFindings(const QJsonObject &report);
     void populateInvestigation(const QJsonObject &report);
     void populateResearch(const QJsonObject &report);
@@ -66,6 +76,8 @@ private:
     void openSelectedResearchLink();
     void refreshViews();
 
+    QWidget *m_reportPage;
+    QPlainTextEdit *m_findingEvidence;
     QTabWidget *m_tabs;
     QTreeWidget *m_overview;
     QTableWidget *m_dns;

@@ -14,13 +14,25 @@ set(CMAKE_AUTORCC ON)
 
 find_package(Qt6 6.2 REQUIRED COMPONENTS Core Gui Widgets)
 
+set(WORKBENCH_DIALOGS
+    src/CommandPaletteDialog.cpp
+    src/CommandPaletteDialog.h
+    src/CompareDialog.cpp
+    src/CompareDialog.h
+    src/SnapshotAuditDialog.cpp
+    src/SnapshotAuditDialog.h
+)
+
 set(WHODIS_GUI_SOURCES
+    ${WORKBENCH_DIALOGS}
     src/AdaptiveItemView.cpp
     src/AdaptiveItemView.h
     src/Appearance.cpp
     src/Appearance.h
     src/AdvancedDialog.cpp
     src/AdvancedDialog.h
+    src/BatchTableModel.cpp
+    src/BatchTableModel.h
     src/BatchWindow.cpp
     src/BatchWindow.h
     src/EngineClient.cpp
@@ -132,10 +144,13 @@ if(BUILD_TESTING)
     find_package(Qt6 6.2 REQUIRED COMPONENTS Test)
     qt_add_executable(whodis-gui-tests
         tests/ResultWidgetTest.cpp
+        ${WORKBENCH_DIALOGS}
         src/AdaptiveItemView.cpp
         src/AdaptiveItemView.h
         src/AdvancedDialog.cpp
         src/AdvancedDialog.h
+        src/BatchTableModel.cpp
+        src/BatchTableModel.h
         src/BatchWindow.cpp
         src/BatchWindow.h
         src/EngineClient.cpp

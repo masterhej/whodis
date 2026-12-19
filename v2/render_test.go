@@ -793,3 +793,23 @@ func TestDetailsDoesNotChangeNonPrettyFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistrationSchemaV6FieldsRenderAcrossHumanFormats(t *testing.T) {
+	result := sampleResult()
+	result.Object.RegistrarIANAID = "4242"
+	result.Object.Redactions = []Redaction{{Name: "Registrant Name", Reason: "privacy", Method: "replacementValue"}}
+	result.Object.SecureDNS = &RDAPSecureDNS{DSData: []DSRecord{{KeyTag: 12345, Algorithm: 13, DigestType: 2, Digest: "FACE"}}}
+	result.Object.ParentLinks = []string{"https://rdap.parent.test/domain/example.com"}
+	result.Object.Entities = []Entity{{Roles: []string{"registrar"}, Organization: "Example Registrar", Entities: []Entity{{Roles: []string{"abuse"}, Email: "abuse@example.test", Phone: "+1.555.0100"}}}}
+
+	for _, format := range []Format{FormatPretty, FormatTree, FormatGeekBoys, FormatPlain, FormatMarkdown} {
+		t.Run(string(format), func(t *testing.T) {
+			output := renderForTest(t, result, format, RenderOptions{Color: "never", Width: 160, Details: true})
+			for _, marker := range []string{"4242", "abuse@example.test", "+1.555.0100", "Registrant Name", "key tags 12345", "rdap.parent.test"} {
+				if !strings.Contains(output, marker) {
+					t.Errorf("%s omitted schema-v6 registration marker %q:\n%s", format, marker, output)
+				}
+			}
+		})
+	}
+}

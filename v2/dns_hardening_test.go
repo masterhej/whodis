@@ -5,12 +5,14 @@ import (
 	"context"
 	"crypto"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"runtime/pprof"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,13 +243,40 @@ func TestTransferClosesPeerOnCancelAndStartError(t *testing.T) {
 		}
 		_, err = transferDNSZone(ctx, "test", resolverSpec{address: ln.Addr().String()}, options)
 		cancel()
-		ln.Close()
 		if err == nil {
+			ln.Close()
 			t.Fatal("expected transfer failure")
 		}
-		if peerErr := <-peer; peerErr != io.EOF {
-			t.Fatalf("peer read = %v, expected EOF", peerErr)
+		select {
+		case peerErr := <-peer:
+			if peerErr != io.EOF {
+				t.Fatalf("peer read = %v, expected EOF", peerErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("transfer peer was not closed promptly")
 		}
+		ln.Close()
+	}
+}
+
+func TestTransportCachesStayEmptyAfterClose(t *testing.T) {
+	provider := newNativeDNSProvider(NetworkPolicy{}).(*nativeDNSProvider)
+	resolver := resolverSpec{transport: "h3", serverName: "resolver.test", url: "https://resolver.test/dns-query"}
+	if provider.h3Transport(resolver) == nil {
+		t.Fatal("expected an HTTP/3 transport before Close")
+	}
+	if err := provider.Close(); err != nil {
+		t.Fatal(err)
+	}
+	query := new(mdns.Msg).SetQuestion("example.test.", mdns.TypeA)
+	if _, _, err := provider.exchangeMessage(t.Context(), query, resolver); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("HTTP/3 exchange after Close = %v, want net.ErrClosed", err)
+	}
+	if _, err := provider.dnscryptResolverInfo(&dnscrypt.Client{}, "invalid stamp"); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("DNSCrypt lookup after Close = %v, want net.ErrClosed", err)
+	}
+	if len(provider.h3Transports) != 0 || len(provider.dnscryptInfo) != 0 {
+		t.Fatal("transport cache repopulated after Close")
 	}
 }
 
@@ -361,7 +390,8 @@ func TestDNSSECUnsignedParentIsIndeterminate(t *testing.T) {
 	question := mdns.Question{Name: child, Qtype: mdns.TypeA, Qclass: mdns.ClassINET}
 	answer := &mdns.Msg{Answer: []mdns.RR{testA(child, "192.0.2.1"), sig(child, child, mdns.TypeA)}}
 	for _, parentCode := range []int{mdns.RcodeSuccess, mdns.RcodeServerFailure} {
-		queriedParent := false
+		var queriedParent atomic.Bool
+		var unexpectedErr atomic.Value
 		p := &nativeDNSProvider{exchangeFunc: func(_ context.Context, req *mdns.Msg, _ resolverSpec) (*mdns.Msg, []byte, error) {
 			reply := new(mdns.Msg).SetReply(req)
 			switch q := req.Question[0]; {
@@ -370,15 +400,20 @@ func TestDNSSECUnsignedParentIsIndeterminate(t *testing.T) {
 			case q.Name == child && q.Qtype == mdns.TypeDS:
 				reply.Answer = []mdns.RR{&mdns.DS{Hdr: testHeader(child, mdns.TypeDS)}, sig(child, parent, mdns.TypeDS)}
 			case q.Name == parent:
-				queriedParent = true
+				queriedParent.Store(true)
 				reply.Rcode = parentCode
 			default:
-				t.Fatalf("unexpected DNSSEC lookup %+v", q)
+				err := fmt.Errorf("unexpected DNSSEC lookup %+v", q)
+				unexpectedErr.Store(err)
+				return nil, nil, err
 			}
 			return reply, nil, nil
 		}}
 		state, detail := p.validateDNSSEC(t.Context(), question, answer, resolverSpec{}, DNSOptions{})
-		if !queriedParent || state != "indeterminate" {
+		if err, _ := unexpectedErr.Load().(error); err != nil {
+			t.Fatal(err)
+		}
+		if !queriedParent.Load() || state != "indeterminate" {
 			t.Fatalf("parent rcode %d: %s (%s)", parentCode, state, detail)
 		}
 	}

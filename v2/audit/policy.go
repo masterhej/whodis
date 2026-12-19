@@ -67,7 +67,7 @@ func ValidatePolicy(policy Policy) error {
 		return fmt.Errorf("unsupported policy schema %d", policy.SchemaVersion)
 	}
 	seen := map[string]bool{}
-	known := map[string]bool{"minimum_registration_days": true, "required_status": true, "forbidden_status": true, "required_dns_record": true, "expected_nameserver": true, "expected_mx": true, "required_dnssec": true, "minimum_tls_days": true, "maximum_finding_severity": true, "allow_diff_path": true}
+	known := map[string]bool{"minimum_registration_days": true, "required_status": true, "forbidden_status": true, "required_dns_record": true, "expected_nameserver": true, "expected_mx": true, "required_dnssec": true, "required_dnssec_validation": true, "minimum_tls_days": true, "maximum_finding_severity": true, "allow_diff_path": true}
 	for _, rule := range policy.Rules {
 		if strings.TrimSpace(rule.ID) == "" || seen[rule.ID] {
 			return fmt.Errorf("policy rule IDs must be non-empty and unique")
@@ -108,7 +108,7 @@ func validateRuleConfig(rule Rule) error {
 				return fmt.Errorf("config.value must be a string")
 			}
 		}
-	case "required_dnssec":
+	case "required_dnssec", "required_dnssec_validation":
 		allowed["state"], requiredString = true, "state"
 	case "maximum_finding_severity":
 		allowed["severity"], requiredString = true, "severity"
@@ -132,10 +132,21 @@ func validateRuleConfig(rule Rule) error {
 			return fmt.Errorf("config.%s must be a non-negative whole number", requiredNumber)
 		}
 	}
-	if rule.Type == "maximum_finding_severity" {
+	return validateRuleValues(rule.Type, config)
+}
+
+func validateRuleValues(ruleType string, config map[string]any) error {
+	switch ruleType {
+	case "maximum_finding_severity":
 		value := whodis.Severity(strings.ToLower(stringConfig(config, "severity")))
 		if value != whodis.SeverityInfo && value != whodis.SeverityWarning && value != whodis.SeverityError {
 			return fmt.Errorf("config.severity must be info, warning, or error")
+		}
+	case "required_dnssec_validation":
+		switch strings.ToLower(stringConfig(config, "state")) {
+		case "secure", "insecure", "bogus", "indeterminate":
+		default:
+			return fmt.Errorf("config.state must be secure, insecure, bogus, or indeterminate")
 		}
 	}
 	return nil
@@ -209,12 +220,12 @@ func evaluateBuiltins(report whodis.Report, scrutiny Scrutiny) []RuleResult {
 	if report.Registration == nil {
 		results = append(results, RuleResult{RuleID: "registration.available", Status: CheckUnknown, Severity: whodis.SeverityError, Message: prefix + "registration data is unavailable"})
 	} else {
-		expiration := expirationTime(report.Registration.Object.Events)
+		expiration, conflicts := resolveExpiration(report.Registration.Object.Events)
 		switch {
 		case expiration.IsZero():
 			results = append(results, RuleResult{RuleID: "registration.expiration", Status: CheckUnknown, Severity: whodis.SeverityWarning, Message: prefix + "registration expiration was not published"})
 		case expiration.Before(time.Now()):
-			results = append(results, RuleResult{RuleID: "registration.expiration", Status: CheckFail, Severity: whodis.SeverityError, Message: prefix + "registration is expired", Evidence: map[string]string{"expiration": expiration.Format(time.RFC3339)}})
+			results = append(results, RuleResult{RuleID: "registration.expiration", Status: CheckFail, Severity: whodis.SeverityError, Message: prefix + "registration is expired", Evidence: expirationEvidence(expiration, conflicts)})
 		default:
 			days := int(time.Until(expiration).Hours() / 24)
 			severity := whodis.SeverityInfo
@@ -225,43 +236,38 @@ func evaluateBuiltins(report whodis.Report, scrutiny Scrutiny) []RuleResult {
 					status = CheckFail
 				}
 			}
-			results = append(results, RuleResult{RuleID: "registration.expiration", Status: status, Severity: severity, Message: fmt.Sprintf("%sregistration expires in %d days", prefix, days), Evidence: map[string]string{"expiration": expiration.Format(time.RFC3339)}})
+			results = append(results, RuleResult{RuleID: "registration.expiration", Status: status, Severity: severity, Message: fmt.Sprintf("%sregistration expires in %d days", prefix, days), Evidence: expirationEvidence(expiration, conflicts)})
 		}
 	}
-	dns := report.DNS
-	if dns == nil && report.Diagnosis != nil {
-		dns = report.Diagnosis.DNS
-	}
+	dns := reportDNS(report)
 	if dns == nil || dns.Inventory == nil {
 		results = append(results, RuleResult{RuleID: "dns.available", Status: CheckUnknown, Severity: whodis.SeverityError, Message: prefix + "DNS inventory is unavailable"})
 	} else {
 		nameservers := 0
-		bogus, secure := false, false
 		for _, record := range dns.Inventory.Records {
 			if record.Type == "NS" {
 				nameservers++
 			}
-		}
-		for _, message := range dns.Messages {
-			bogus = bogus || message.DNSSEC == "bogus"
-			secure = secure || message.DNSSEC == "secure"
 		}
 		if nameservers == 0 {
 			results = append(results, RuleResult{RuleID: "dns.nameservers", Status: CheckFail, Severity: whodis.SeverityError, Message: prefix + "no authoritative nameserver records were discovered"})
 		} else {
 			results = append(results, RuleResult{RuleID: "dns.nameservers", Status: CheckPass, Severity: whodis.SeverityInfo, Message: fmt.Sprintf("%s%d authoritative nameserver records discovered", prefix, nameservers)})
 		}
-		if bogus {
+		switch dnssecValidationState(dns.Messages) {
+		case "bogus":
 			results = append(results, RuleResult{RuleID: "dns.dnssec", Status: CheckFail, Severity: whodis.SeverityError, Message: prefix + "DNSSEC validation is bogus"})
-		} else if secure {
+		case "secure":
 			results = append(results, RuleResult{RuleID: "dns.dnssec", Status: CheckPass, Severity: whodis.SeverityInfo, Message: prefix + "DNSSEC validation succeeded"})
-		} else if scrutiny != ScrutinyBasic {
-			status := CheckPass
-			severity := whodis.SeverityWarning
-			if scrutiny == ScrutinyStrict {
-				status = CheckFail
+		default:
+			if scrutiny != ScrutinyBasic {
+				status := CheckPass
+				severity := whodis.SeverityWarning
+				if scrutiny == ScrutinyStrict {
+					status = CheckFail
+				}
+				results = append(results, RuleResult{RuleID: "dns.dnssec", Status: status, Severity: severity, Message: prefix + "no secure DNSSEC validation was observed"})
 			}
-			results = append(results, RuleResult{RuleID: "dns.dnssec", Status: status, Severity: severity, Message: prefix + "no secure DNSSEC validation was observed"})
 		}
 	}
 	for _, finding := range reportFindings(report) {
@@ -302,6 +308,8 @@ func evaluateCustomRule(report whodis.Report, rule Rule) RuleResult {
 		return evaluateRegistrationStatus(report, rule.Type, config, result)
 	case "required_dnssec":
 		return evaluateRequiredDNSSEC(report, config, result)
+	case "required_dnssec_validation":
+		return evaluateRequiredDNSSECValidation(report, config, result)
 	case "expected_nameserver", "expected_mx", "required_dns_record":
 		return evaluateRequiredDNSRecord(report, rule.Type, config, result)
 	case "minimum_tls_days":
@@ -324,13 +332,14 @@ func evaluateMinimumRegistrationDays(report whodis.Report, config map[string]any
 	if report.Registration == nil {
 		return result
 	}
-	expires := expirationTime(report.Registration.Object.Events)
+	expires, conflicts := resolveExpiration(report.Registration.Object.Events)
 	if expires.IsZero() {
 		return result
 	}
 	days := int(time.Until(expires).Hours() / 24)
 	result.Status = CheckPass
 	result.Message = fmt.Sprintf("registration lifetime is %d days", days)
+	result.Evidence = expirationEvidence(expires, conflicts)
 	if days < int(numberConfig(config, "days")) {
 		result.Status = CheckFail
 	}
@@ -352,14 +361,17 @@ func evaluateRegistrationStatus(report whodis.Report, ruleType string, config ma
 }
 
 func evaluateRequiredDNSSEC(report whodis.Report, config map[string]any, result RuleResult) RuleResult {
+	expected := strings.ToLower(stringConfig(config, "state"))
+	if expected == "secure" {
+		return evaluateRequiredDNSSECValidation(report, config, result)
+	}
 	actual := ""
 	if report.Registration != nil {
-		actual = strings.ToLower(report.Registration.Object.DNSSEC)
+		actual = strings.ToLower(strings.TrimSpace(report.Registration.Object.DNSSEC))
 	}
 	if actual == "" {
 		return result
 	}
-	expected := strings.ToLower(stringConfig(config, "state"))
 	result.Status = CheckPass
 	if actual != expected {
 		result.Status = CheckFail
@@ -368,36 +380,378 @@ func evaluateRequiredDNSSEC(report whodis.Report, config map[string]any, result 
 	return result
 }
 
-func evaluateRequiredDNSRecord(report whodis.Report, ruleType string, config map[string]any, result RuleResult) RuleResult {
-	records := reportRecords(report)
-	if len(records) == 0 {
+func evaluateRequiredDNSSECValidation(report whodis.Report, config map[string]any, result RuleResult) RuleResult {
+	dns := reportDNS(report)
+	if dns == nil || len(dns.Messages) == 0 {
 		return result
 	}
-	wantedType := strings.ToUpper(stringConfig(config, "type"))
-	switch ruleType {
-	case "expected_nameserver":
-		wantedType = "NS"
-	case "expected_mx":
-		wantedType = "MX"
+	actual := dnssecValidationState(dns.Messages)
+	if actual == "" {
+		return result
 	}
+	expected := strings.ToLower(stringConfig(config, "state"))
+	result.Status = CheckPass
+	if actual != expected {
+		result.Status = CheckFail
+	}
+	result.Message = fmt.Sprintf("DNSSEC validation state is %s; expected %s", actual, expected)
+	result.Evidence = map[string]string{"state": actual, "expected": expected}
+	return result
+}
+
+func dnssecValidationState(messages []whodis.DNSMessage) string {
+	var bogus, secure, insecure, indeterminate bool
+	for _, message := range messages {
+		switch strings.ToLower(strings.TrimSpace(message.DNSSEC)) {
+		case "bogus":
+			bogus = true
+		case "secure":
+			secure = true
+		case "insecure":
+			insecure = true
+		case "indeterminate":
+			indeterminate = true
+		}
+	}
+	switch {
+	case bogus:
+		return "bogus"
+	case secure:
+		return "secure"
+	case insecure:
+		return "insecure"
+	case indeterminate:
+		return "indeterminate"
+	default:
+		return ""
+	}
+}
+
+func evaluateRequiredDNSRecord(report whodis.Report, ruleType string, config map[string]any, result RuleResult) RuleResult {
+	dns := reportDNS(report)
+	wantedType := requiredDNSRecordType(ruleType, config)
 	owner := report.Subject.Canonical
 	if report.Operation == whodis.OperationInspect && report.Subject.RegistrationDomain != "" {
 		owner = report.Subject.RegistrationDomain
 	}
 	wantedValue := stringConfig(config, "value")
-	found := false
-	for _, record := range records {
+	for _, record := range dnsCandidateRecords(dns) {
 		if dnsNameEqual(record.Name, owner) && strings.EqualFold(record.Type, wantedType) && matchesRecordValue(wantedType, record.Value, wantedValue, ruleType == "expected_mx") {
-			found = true
-			break
+			result.Status = CheckPass
+			result.Message = fmt.Sprintf("required %s record found=true", wantedType)
+			return result
 		}
 	}
-	result.Status = CheckPass
-	if !found {
-		result.Status = CheckFail
+	if incomplete, reason := dnsInventoryIncomplete(report, dns, owner, wantedType); incomplete {
+		return incompleteDNSRecordResult(result, wantedType, reason)
 	}
-	result.Message = fmt.Sprintf("required %s record found=%t", wantedType, found)
+	hasInventoryRecords := dns != nil && dns.Inventory != nil && len(dns.Inventory.Records) > 0
+	if !hasInventoryRecords && !hasUsableDNSMessage(dns, owner, wantedType) {
+		return result
+	}
+	result.Status = CheckFail
+	result.Message = fmt.Sprintf("required %s record found=false", wantedType)
 	return result
+}
+
+func dnsCandidateRecords(dns *whodis.DNSOperationResult) []whodis.DNSRecord {
+	if dns == nil {
+		return nil
+	}
+	var records []whodis.DNSRecord
+	if dns.Inventory != nil {
+		records = append(records, dns.Inventory.Records...)
+	}
+	for _, message := range dns.Messages {
+		if isUsableDNSMessage(message) {
+			records = append(records, message.Answer...)
+		}
+	}
+	return records
+}
+
+func incompleteDNSRecordResult(result RuleResult, wantedType, reason string) RuleResult {
+	result.Status = CheckUnknown
+	result.Message = fmt.Sprintf("required %s record could not be confirmed due to incomplete DNS inventory", wantedType)
+	if reason = strings.TrimSpace(reason); reason != "" {
+		result.Evidence = map[string]string{"reason": reason}
+	}
+	return result
+}
+
+func requiredDNSRecordType(ruleType string, config map[string]any) string {
+	switch ruleType {
+	case "expected_nameserver":
+		return "NS"
+	case "expected_mx":
+		return "MX"
+	default:
+		return strings.ToUpper(stringConfig(config, "type"))
+	}
+}
+
+func dnsInventoryIncomplete(report whodis.Report, dns *whodis.DNSOperationResult, owner, wantedType string) (bool, string) {
+	if hasUsableDNSMessage(dns, owner, wantedType) {
+		return false, ""
+	}
+	for _, opErr := range report.Errors {
+		if isDNSAffectingError(opErr) {
+			return true, opErr.Message
+		}
+	}
+	if dns != nil {
+		if incomplete, reason := dnsMessagesIncomplete(dns.Messages, owner, wantedType); incomplete {
+			return true, reason
+		}
+		if incomplete, reason := dnsWarningsIncomplete(dns.Warnings, true); incomplete {
+			return true, reason
+		}
+		if dns.Inventory != nil {
+			if incomplete, reason := dnsWarningsIncomplete(dns.Inventory.Warnings, true); incomplete {
+				return true, reason
+			}
+		}
+	}
+	if report.Diagnosis != nil {
+		if incomplete, reason := dnsWarningsIncomplete(report.Diagnosis.Warnings, false); incomplete {
+			return true, reason
+		}
+	}
+	return false, ""
+}
+
+func isDNSAffectingError(opErr whodis.OperationError) bool {
+	provider := strings.ToLower(strings.TrimSpace(opErr.Provider))
+	switch provider {
+	case "dns", "inspect":
+		return true
+	case "diagnose":
+		return !isNonDNSMessage(strings.ToLower(strings.TrimSpace(opErr.Message)))
+	}
+	switch opErr.Operation {
+	case whodis.OperationDNSInventory, whodis.OperationDNSQuery, whodis.OperationDNSCompare, whodis.OperationDNSTrace:
+		return true
+	case whodis.OperationInspect:
+		return provider == ""
+	case whodis.OperationDiagnose:
+		return provider == "" && !isNonDNSMessage(strings.ToLower(strings.TrimSpace(opErr.Message)))
+	default:
+		return false
+	}
+}
+
+type dnsQuestionKey struct {
+	name       string
+	recordType string
+}
+
+func normalizeDNSQuestionKey(name, recordType string) dnsQuestionKey {
+	return dnsQuestionKey{
+		name:       strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), ".")),
+		recordType: strings.ToUpper(strings.TrimSpace(recordType)),
+	}
+}
+
+func isUsableDNSMessage(message whodis.DNSMessage) bool {
+	if strings.TrimSpace(message.Error) != "" {
+		return false
+	}
+	rcode := strings.ToUpper(strings.TrimSpace(message.Rcode))
+	return rcode == "NOERROR" || rcode == "NXDOMAIN"
+}
+
+func dnsMessageFailureReason(message whodis.DNSMessage) string {
+	if errText := strings.TrimSpace(message.Error); errText != "" {
+		return errText
+	}
+	rcode := strings.ToUpper(strings.TrimSpace(message.Rcode))
+	if rcode != "" && rcode != "NOERROR" && rcode != "NXDOMAIN" {
+		return "DNS query returned " + strings.TrimSpace(message.Rcode)
+	}
+	return ""
+}
+
+func hasUsableDNSMessage(dns *whodis.DNSOperationResult, owner, wantedType string) bool {
+	if dns == nil {
+		return false
+	}
+	target := normalizeDNSQuestionKey(owner, wantedType)
+	if target.name == "" || target.recordType == "" {
+		return false
+	}
+	for _, message := range dns.Messages {
+		if isUsableDNSMessage(message) && normalizeDNSQuestionKey(message.Name, message.Type) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func dnsMessagesIncomplete(messages []whodis.DNSMessage, owner, wantedType string) (bool, string) {
+	if len(messages) == 0 {
+		return false, ""
+	}
+	usable := make(map[dnsQuestionKey]bool, len(messages))
+	for _, message := range messages {
+		if !isUsableDNSMessage(message) {
+			continue
+		}
+		key := normalizeDNSQuestionKey(message.Name, message.Type)
+		if key.name != "" && key.recordType != "" {
+			usable[key] = true
+		}
+	}
+	target := normalizeDNSQuestionKey(owner, wantedType)
+	if target.name != "" && target.recordType != "" && usable[target] {
+		return false, ""
+	}
+	firstUnrecovered := ""
+	for _, message := range messages {
+		reason := dnsMessageFailureReason(message)
+		if reason == "" {
+			continue
+		}
+		key := normalizeDNSQuestionKey(message.Name, message.Type)
+		if key.name != "" && key.recordType != "" && usable[key] {
+			continue
+		}
+		if target.name != "" && target.recordType != "" && key == target {
+			return true, reason
+		}
+		if firstUnrecovered == "" {
+			firstUnrecovered = reason
+		}
+	}
+	if firstUnrecovered != "" {
+		return true, firstUnrecovered
+	}
+	return false, ""
+}
+
+func dnsWarningsIncomplete(warnings []string, fromDNS bool) (bool, string) {
+	for _, warning := range warnings {
+		if isDNSIncompleteWarning(warning, fromDNS) {
+			return true, warning
+		}
+	}
+	return false, ""
+}
+
+func isDNSIncompleteWarning(warning string, fromDNS bool) bool {
+	lower := strings.ToLower(strings.TrimSpace(warning))
+	if lower == "" {
+		return false
+	}
+	if containsAnySubstring(lower, "dnssec validation", "dnssec verification", "no dnssec", "no dnskey") {
+		return false
+	}
+	if !fromDNS && isNonDNSMessage(lower) {
+		return false
+	}
+	if !fromDNS && containsAnySubstring(lower, "context deadline exceeded", "context canceled", "context cancelled") {
+		return true
+	}
+	if !fromDNS && !hasDNSWarningContext(lower) {
+		return false
+	}
+	if hasConcreteDNSFailurePhrase(lower) {
+		return true
+	}
+	return containsAnySubstring(lower, "dns query", "dns queries", "dns lookup", "dns inventory", "inventory query", "inventory queries", "inventory", "resolver", "nameserver", "delegation", "dnssec query", "dnssec lookup", "dns server") &&
+		containsAnySubstring(lower, " failed", "fail:", "unavailable", "incomplete")
+}
+
+func isNonDNSMessage(lower string) bool {
+	if lower == "" || hasDNSWarningContext(lower) {
+		return false
+	}
+	return hasAnyToken(lower, "http", "https", "tls", "smtp", "mail", "path", "mta-sts", "traceroute") ||
+		containsAnySubstring(lower, "service probe", "diagnostic destination", "diagnostic address")
+}
+
+func hasDNSWarningContext(lower string) bool {
+	return hasAnyToken(lower,
+		"dns",
+		"dns-over-https",
+		"dns-over-tls",
+		"dnssec",
+		"resolver",
+		"resolvers",
+		"nameserver",
+		"nameservers",
+		"delegation",
+		"delegations",
+		"inventory",
+	)
+}
+
+func hasAnyToken(lower string, tokens ...string) bool {
+	fields := strings.FieldsFunc(lower, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '-' && r != '.'
+	})
+	for _, field := range fields {
+		field = strings.Trim(field, ".")
+		for _, token := range tokens {
+			if field == token {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasConcreteDNSFailurePhrase(lower string) bool {
+	return containsAnySubstring(lower,
+		"context deadline exceeded",
+		"deadline exceeded",
+		"context canceled",
+		"context cancelled",
+		"canceled",
+		"cancelled",
+		"i/o timeout",
+		"timed out",
+		"timeout",
+		"servfail",
+		"refused",
+		"unreachable",
+		"dns unavailable",
+		"query failed",
+		"queries failed",
+		"lookup failed",
+		"inventory failed",
+		"resolver failed",
+		"dns failed",
+		"failed to query",
+		"failed to resolve",
+		"failed to collect",
+		"dns error",
+		"query error",
+		"lookup error",
+		"inventory error",
+		"resolver error",
+		"transport error",
+		"network error",
+		"i/o error",
+		"error querying",
+		"error resolving",
+		"could not query",
+		"could not resolve",
+		"could not reach",
+		"could not determine a system dns resolver",
+		"no dns resolver",
+		"no dns server",
+		"no dns response",
+		"no dns answer",
+	)
+}
+
+func containsAnySubstring(value string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(value, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func dnsNameEqual(left, right string) bool {
@@ -439,15 +793,38 @@ func evaluateMinimumTLSDays(report whodis.Report, config map[string]any, result 
 		return result
 	}
 	minimum := int(numberConfig(config, "days"))
-	result.Status = CheckPass
-	result.Message = "TLS certificates satisfy minimum lifetime"
-	for _, probe := range report.Diagnosis.TLS {
-		if probe.NotAfter.IsZero() || int(time.Until(probe.NotAfter).Hours()/24) < minimum {
+	unknownIndex := -1
+	for index, probe := range report.Diagnosis.TLS {
+		if probe.NotAfter.IsZero() {
+			if unknownIndex < 0 {
+				unknownIndex = index
+			}
+			continue
+		}
+		if int(time.Until(probe.NotAfter).Hours()/24) < minimum {
 			result.Status = CheckFail
 			result.Message = "a TLS certificate is below the minimum remaining lifetime"
-			break
+			result.Evidence = map[string]string{"server_name": probe.ServerName, "not_after": probe.NotAfter.UTC().Format(time.RFC3339)}
+			return result
 		}
 	}
+	if unknownIndex >= 0 {
+		probe := report.Diagnosis.TLS[unknownIndex]
+		result.Status = CheckUnknown
+		result.Message = "TLS certificate lifetime could not be determined for all probes"
+		if probe.ServerName != "" || probe.Error != "" {
+			result.Evidence = map[string]string{}
+			if probe.ServerName != "" {
+				result.Evidence["server_name"] = probe.ServerName
+			}
+			if probe.Error != "" {
+				result.Evidence["error"] = probe.Error
+			}
+		}
+		return result
+	}
+	result.Status = CheckPass
+	result.Message = "TLS certificates satisfy minimum lifetime"
 	return result
 }
 
@@ -485,28 +862,101 @@ func reportFindings(report whodis.Report) []whodis.Finding {
 	return unique
 }
 
-func expirationTime(events []whodis.Event) time.Time {
-	var latest time.Time
-	for _, event := range events {
-		if !strings.Contains(strings.ToLower(event.Action), "expir") && !strings.Contains(strings.ToLower(event.Action), "expiry") {
-			continue
-		}
-		if value, err := time.Parse(time.RFC3339Nano, event.Date); err == nil && value.After(latest) {
-			latest = value
-		}
-	}
-	return latest
+var expirationDateLayouts = []string{
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02T15:04:05Z",
+	"2006-01-02 15:04:05 UTC",
+	"2006-01-02 15:04:05",
+	"2006-01-02",
+	"02-Jan-2006",
+	"2-Jan-2006",
+	"02-January-2006",
+	"2006.01.02",
+	"2006/01/02",
 }
 
-func reportRecords(report whodis.Report) []whodis.DNSRecord {
-	dns := report.DNS
-	if dns == nil && report.Diagnosis != nil {
-		dns = report.Diagnosis.DNS
+func parseExpirationDate(value string) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, false
 	}
-	if dns == nil || dns.Inventory == nil {
-		return nil
+	normalized := normalizeExpirationMonth(value)
+	for _, layout := range expirationDateLayouts {
+		if parsed, err := time.Parse(layout, normalized); err == nil {
+			return parsed.UTC(), true
+		}
 	}
-	return dns.Inventory.Records
+	return time.Time{}, false
+}
+
+func normalizeExpirationMonth(value string) string {
+	parts := strings.Split(value, "-")
+	if len(parts) != 3 || len(parts[1]) < 3 {
+		return value
+	}
+	for _, r := range parts[1] {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return value
+		}
+	}
+	parts[1] = strings.ToUpper(parts[1][:1]) + strings.ToLower(parts[1][1:])
+	return strings.Join(parts, "-")
+}
+
+func expirationTime(events []whodis.Event) time.Time {
+	earliest, _ := resolveExpiration(events)
+	return earliest
+}
+
+func resolveExpiration(events []whodis.Event) (time.Time, []string) {
+	var parsed []time.Time
+	for _, event := range events {
+		action := strings.ToLower(event.Action)
+		if !strings.Contains(action, "expir") && !strings.Contains(action, "expiry") {
+			continue
+		}
+		if value, ok := parseExpirationDate(event.Date); ok {
+			parsed = append(parsed, value)
+		}
+	}
+	if len(parsed) == 0 {
+		return time.Time{}, nil
+	}
+	sort.Slice(parsed, func(left, right int) bool { return parsed[left].Before(parsed[right]) })
+	earliest := parsed[0]
+	distinct := []time.Time{earliest}
+	for _, value := range parsed[1:] {
+		if !value.Equal(distinct[len(distinct)-1]) {
+			distinct = append(distinct, value)
+		}
+	}
+	if len(distinct) <= 1 {
+		return earliest, nil
+	}
+	conflicts := make([]string, len(distinct))
+	for index, value := range distinct {
+		conflicts[index] = value.UTC().Format(time.RFC3339Nano)
+	}
+	return earliest, conflicts
+}
+
+func expirationEvidence(expiration time.Time, conflicts []string) map[string]string {
+	evidence := map[string]string{"expiration": expiration.UTC().Format(time.RFC3339Nano)}
+	if len(conflicts) > 1 {
+		evidence["conflicting_expirations"] = strings.Join(conflicts, ", ")
+	}
+	return evidence
+}
+
+func reportDNS(report whodis.Report) *whodis.DNSOperationResult {
+	if report.DNS != nil {
+		return report.DNS
+	}
+	if report.Diagnosis != nil {
+		return report.Diagnosis.DNS
+	}
+	return nil
 }
 
 func stringConfig(config map[string]any, key string) string {

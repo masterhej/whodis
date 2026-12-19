@@ -629,3 +629,50 @@ func TestConfigCommandValidationAndLookupEscape(t *testing.T) {
 		t.Fatalf("parseArgs(-- config) = (%+v, %v), want literal config target", options, err)
 	}
 }
+
+func TestCloudRangesConfigDefaultsOffAndToggles(t *testing.T) {
+	directory := t.TempDir()
+	runtime := testRuntime(directory, nil, false)
+	code, stdout, stderr := runCLIForTest(t, runtime, "config", "get", "cloud-ranges")
+	if code != 0 || stdout != "off\n" || stderr != "" {
+		t.Fatalf("default cloud-ranges = (%d, %q, %q), want off", code, stdout, stderr)
+	}
+	code, _, stderr = runCLIForTest(t, runtime, "config", "set", "cloud-ranges", "on")
+	if code != 0 || stderr != "" {
+		t.Fatalf("set cloud-ranges on = (%d, %q)", code, stderr)
+	}
+	config, exists, err := loadUserConfig(runtime)
+	if err != nil || !exists || !config.CloudRanges {
+		t.Fatalf("saved cloud-ranges config = (%+v, %v, %v)", config, exists, err)
+	}
+	code, stdout, stderr = runCLIForTest(t, runtime, "config", "get", "cloud-ranges")
+	if code != 0 || stdout != "on\n" || stderr != "" {
+		t.Fatalf("saved cloud-ranges = (%d, %q, %q), want on", code, stdout, stderr)
+	}
+	code, _, stderr = runCLIForTest(t, runtime, "config", "set", "cloud-ranges", "off")
+	if code != 0 || stderr != "" {
+		t.Fatalf("set cloud-ranges off = (%d, %q)", code, stderr)
+	}
+	code, stdout, stderr = runCLIForTest(t, runtime, "config", "get", "cloud-ranges")
+	if code != 0 || stdout != "off\n" || stderr != "" {
+		t.Fatalf("off cloud-ranges = (%d, %q, %q), want off", code, stdout, stderr)
+	}
+	if code, _, stderr := runCLIForTest(t, runtime, "config", "set", "cloud-ranges", "sometimes"); code != 2 || stderr == "" {
+		t.Fatalf("invalid cloud-ranges = (%d, %q), want usage error", code, stderr)
+	}
+}
+
+func TestCloudRangesSavedPreferenceAppliesUnlessDisabled(t *testing.T) {
+	directory := t.TempDir()
+	writeConfigForTest(t, directory, `{"cloud_ranges":true}`)
+	options := cliOptions{task: taskInvestigate}
+	applyUserConfigDefaults(&options, userConfig{CloudRanges: true})
+	if !options.cloudRanges {
+		t.Fatal("saved cloud-ranges preference was not applied")
+	}
+	options = cliOptions{task: taskInvestigate, cloudRangesSet: true}
+	applyUserConfigDefaults(&options, userConfig{CloudRanges: true})
+	if options.cloudRanges {
+		t.Fatal("--no-cloud-ranges was overridden by saved preference")
+	}
+}

@@ -199,7 +199,7 @@ func renderProjectedBatch(writer io.Writer, batch BatchResult, format Format, op
 			return err
 		}
 		for _, item := range projected.Items {
-			if err := csvWriter.Write(projectedCells(item, projected.Fields)); err != nil {
+			if err := writeSpreadsheetSafeCSVRow(csvWriter, projectedCells(item, projected.Fields)); err != nil {
 				return err
 			}
 		}
@@ -246,7 +246,7 @@ func renderLegacyBatchCSV(writer io.Writer, batch BatchResult) error {
 		if item.Error != nil {
 			row[6] = string(item.Error.Kind) + ": " + item.Error.Message
 		}
-		if err := csvWriter.Write(row); err != nil {
+		if err := writeSpreadsheetSafeCSVRow(csvWriter, row); err != nil {
 			return err
 		}
 	}

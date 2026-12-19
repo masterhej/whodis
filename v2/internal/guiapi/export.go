@@ -3,7 +3,13 @@ package guiapi
 import (
 	"bytes"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/Alex9001/whodis/v2"
@@ -17,6 +23,16 @@ var defaultBatchFields = []whodis.ProjectionField{
 
 func renderExport(batch whodis.BatchResult, params exportParams) (exportResult, error) {
 	format := strings.ToLower(strings.TrimSpace(params.Format))
+	if params.PrivacyRedact && format == "raw" {
+		return exportResult{}, fmt.Errorf("raw export is unavailable when privacy_redact is true")
+	}
+	if params.PrivacyRedact {
+		var err error
+		batch, err = privacyRedactedCopy(batch)
+		if err != nil {
+			return exportResult{}, fmt.Errorf("could not prepare private export: %w", err)
+		}
+	}
 	fields, err := exportFields(params.Fields)
 	if err != nil {
 		return exportResult{}, err
@@ -45,6 +61,16 @@ func renderExport(batch whodis.BatchResult, params exportParams) (exportResult, 
 
 func renderReportExport(batch whodis.BatchReport, params exportParams) (exportResult, error) {
 	format := strings.ToLower(strings.TrimSpace(params.Format))
+	if params.PrivacyRedact && format == "raw" {
+		return exportResult{}, fmt.Errorf("raw export is unavailable when privacy_redact is true")
+	}
+	if params.PrivacyRedact {
+		var err error
+		batch, err = privacyRedactedCopy(batch)
+		if err != nil {
+			return exportResult{}, fmt.Errorf("could not prepare private export: %w", err)
+		}
+	}
 	var output bytes.Buffer
 	var renderFormat whodis.Format
 	mime, extension := "text/plain", "txt"
@@ -77,68 +103,16 @@ func renderReportExport(batch whodis.BatchReport, params exportParams) (exportRe
 func renderReportCSV(output *bytes.Buffer, batch whodis.BatchReport, comma rune) error {
 	writer := csv.NewWriter(output)
 	writer.Comma = comma
-	if err := writer.Write([]string{"TARGET", "OPERATION", "EXPIRATION", "REGISTRAR", "DNS_RECORDS", "FINDINGS", "ERROR"}); err != nil {
+	if err := writer.Write(whodis.ReportCSVHeader()); err != nil {
 		return err
 	}
 	for _, report := range batch.Reports {
-		expiration, registrar, dnsRecords, findings := "", "", 0, 0
-		if report.Registration != nil {
-			expiration = strings.Join(eventValues(report.Registration.Object.Events, "expiration", "expiry", "expires"), "; ")
-			registrar = report.Registration.Object.Registrar
-		}
-		if report.DNS != nil {
-			dnsRecords = reportDNSRecordCount(report.DNS)
-		}
-		findingIDs := make(map[string]bool)
-		for _, finding := range report.Findings {
-			findingIDs[finding.ID+"\x00"+string(finding.Severity)+"\x00"+finding.Title+"\x00"+finding.Summary] = true
-		}
-		if report.Diagnosis != nil {
-			for _, finding := range report.Diagnosis.Findings {
-				findingIDs[finding.ID+"\x00"+string(finding.Severity)+"\x00"+finding.Title+"\x00"+finding.Summary] = true
-			}
-			if report.Diagnosis.DNS != nil {
-				dnsRecords = reportDNSRecordCount(report.Diagnosis.DNS)
-			}
-		}
-		findings = len(findingIDs)
-		errorValues := make([]string, 0, len(report.Errors))
-		for _, operationError := range report.Errors {
-			errorValues = append(errorValues, string(operationError.Kind)+": "+operationError.Message)
-		}
-		if err := writeSpreadsheetRow(writer, []string{report.Subject.Canonical, string(report.Operation), expiration, registrar, fmt.Sprint(dnsRecords), fmt.Sprint(findings), strings.Join(errorValues, "; ")}); err != nil {
+		if err := writeSpreadsheetRow(writer, whodis.ReportCSVRow(report)); err != nil {
 			return err
 		}
 	}
 	writer.Flush()
 	return writer.Error()
-}
-
-func reportDNSRecordCount(result *whodis.DNSOperationResult) int {
-	if result == nil {
-		return 0
-	}
-	seen := make(map[string]bool)
-	add := func(records []whodis.DNSRecord) {
-		for _, record := range records {
-			seen[record.Name+"\x00"+record.Type+"\x00"+record.Value] = true
-		}
-	}
-	if result.Inventory != nil {
-		add(result.Inventory.Records)
-	}
-	if result.Transfer != nil {
-		add(result.Transfer.Records)
-	}
-	for _, message := range result.Messages {
-		add(message.Answer)
-		add(message.Authority)
-		add(message.Additional)
-	}
-	for _, remote := range result.Remote {
-		add(remote.Answers)
-	}
-	return len(seen)
 }
 
 func exportFields(values []string) ([]whodis.ProjectionField, error) {
@@ -241,4 +215,221 @@ func nonEmpty(value string) []string {
 		return nil
 	}
 	return []string{strings.TrimSpace(value)}
+}
+
+var (
+	privacyEmailPattern  = regexp.MustCompile(`(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b`)
+	privacySecretPattern = regexp.MustCompile(`(?i)\b(authorization|api[-_ ]?key|(?:[a-z0-9]+[-_])*token|secret|password|cookie|x-otx-api-key)\b(\s*[:=]\s*)([^\r\n]+)`)
+	privacyBearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[^\s;,]+`)
+	privacyURLPattern    = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`)
+)
+
+// The JSON round trip detaches nested slices and maps and drops non-serialized
+// fields, including registration source bodies, before any renderer runs.
+func privacyRedactedCopy[T any](input T) (T, error) {
+	var clone T
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		return clone, err
+	}
+	if err := json.Unmarshal(encoded, &clone); err != nil {
+		return clone, err
+	}
+	redactPrivacyValue(reflect.ValueOf(&clone).Elem(), "")
+	return clone, nil
+}
+
+func redactPrivacyValue(value reflect.Value, context string) {
+	if !value.IsValid() {
+		return
+	}
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if !value.IsNil() {
+			redactPrivacyValue(value.Elem(), context)
+		}
+	case reflect.Struct:
+		redactPrivacyStruct(value)
+		valueType := value.Type()
+		for index := 0; index < value.NumField(); index++ {
+			if valueType.Field(index).PkgPath == "" {
+				redactPrivacyValue(value.Field(index), valueType.Field(index).Name)
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		redactPrivacySlice(value, context)
+	case reflect.Map:
+		redactPrivacyMap(value, context)
+	case reflect.String:
+		if value.CanSet() {
+			value.SetString(redactPrivacyString(value.String(), context))
+		}
+	}
+}
+
+func redactPrivacyStruct(value reflect.Value) {
+	if !value.CanAddr() || !value.Addr().CanInterface() {
+		return
+	}
+	// WHOIS extras duplicate unstructured contact records under registry-specific keys.
+	if object, ok := value.Addr().Interface().(*whodis.Object); ok {
+		object.Extras = nil
+	}
+	if entity, ok := value.Addr().Interface().(*whodis.Entity); ok {
+		for index := range entity.Address {
+			if strings.TrimSpace(entity.Address[index]) != "" {
+				entity.Address[index] = "[redacted]"
+			}
+		}
+	}
+	if evidence, ok := value.Addr().Interface().(*whodis.InvestigationEvidence); ok && sensitivePrivacyName(normalizePrivacyName(evidence.Field)) && evidence.Value != "" {
+		evidence.Value = "[redacted]"
+	}
+}
+
+func redactPrivacySlice(value reflect.Value, context string) {
+	if value.Kind() == reflect.Slice && value.Type().Elem().Kind() == reflect.Uint8 && normalizePrivacyName(context) == "raw" {
+		if value.CanSet() {
+			value.SetZero()
+		}
+		return
+	}
+	for index := 0; index < value.Len(); index++ {
+		redactPrivacyValue(value.Index(index), context)
+	}
+}
+
+func redactPrivacyMap(value reflect.Value, context string) {
+	if value.IsNil() {
+		return
+	}
+	iterator := value.MapRange()
+	for iterator.Next() {
+		key := iterator.Key()
+		childContext := context
+		if key.Kind() == reflect.String {
+			childContext = key.String()
+		}
+		element := reflect.New(value.Type().Elem()).Elem()
+		element.Set(iterator.Value())
+		redactPrivacyValue(element, childContext)
+		value.SetMapIndex(key, element)
+	}
+}
+
+func redactPrivacyString(value, context string) string {
+	if strings.TrimSpace(value) == "" {
+		return value
+	}
+	normalizedContext := normalizePrivacyName(context)
+	if normalizedContext == "raw" {
+		return ""
+	}
+	if sensitivePrivacyName(normalizedContext) {
+		return "[redacted]"
+	}
+	if normalizedContext == "resolver" && value != "system" && value != "authoritative" {
+		return "[redacted-endpoint]"
+	}
+	value = privacyURLPattern.ReplaceAllStringFunc(value, sanitizePrivacyURL)
+	value = privacyEmailPattern.ReplaceAllString(value, "[redacted-email]")
+	value = privacySecretPattern.ReplaceAllString(value, "${1}${2}[redacted]")
+	value = privacyBearerPattern.ReplaceAllString(value, "Bearer [redacted]")
+	if endpointPrivacyContext(normalizedContext) {
+		return sanitizePrivacyEndpoint(value)
+	}
+	return value
+}
+
+func normalizePrivacyName(value string) string {
+	value = strings.ToLower(value)
+	var normalized strings.Builder
+	for _, character := range value {
+		if character >= 'a' && character <= 'z' || character >= '0' && character <= '9' {
+			normalized.WriteRune(character)
+		}
+	}
+	return normalized.String()
+}
+
+func sensitivePrivacyName(normalized string) bool {
+	for _, marker := range []string{"contact", "email", "phone", "postaladdress", "authorization", "apikey", "token", "secret", "password", "cookie"} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func endpointPrivacyContext(normalized string) bool {
+	switch normalized {
+	case "endpoint", "authority", "resolver", "server", "url", "finalurl", "canonicalurl", "cloudsource", "originsource":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizePrivacyEndpoint(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return value
+	}
+	if strings.Contains(trimmed, "://") {
+		return sanitizePrivacyURL(trimmed)
+	}
+	host := trimmed
+	if parsedHost, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = parsedHost
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	if privateOrLocalPrivacyHost(host) {
+		return "[redacted-endpoint]"
+	}
+	return value
+}
+
+func sanitizePrivacyURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return "[redacted-url]"
+	}
+	if parsed.Scheme == "sdns" || parsed.Scheme == "dnscrypt" || privateOrLocalPrivacyHost(parsed.Hostname()) {
+		return "[redacted-url]"
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String()
+}
+
+func privateOrLocalPrivacyHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false
+	}
+	if withoutZone, _, found := strings.Cut(host, "%"); found {
+		host = withoutZone
+	}
+	if address, err := netip.ParseAddr(host); err == nil {
+		return privatePrivacyIP(address.Unmap())
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range []string{"localhost", "local", "lan", "home", "internal", "intranet", "corp", "home.arpa"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func privatePrivacyIP(address netip.Addr) bool {
+	if address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() || address.IsLinkLocalMulticast() || address.IsMulticast() || address.IsUnspecified() {
+		return true
+	}
+	return netip.MustParsePrefix("100.64.0.0/10").Contains(address)
 }

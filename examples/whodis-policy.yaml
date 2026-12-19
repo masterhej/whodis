@@ -26,8 +26,11 @@ rules:
     severity: warning
     config:
       days: 14
-  - id: ignore-routine-ttl-paths
+  # DNS record TTLs and transient message metadata (IDs, durations, raw wire bytes)
+  # are already ignored by default during semantic diffs. Scope allow_diff_path rules
+  # narrowly to specific non-critical paths instead of entire DNS subtrees.
+  - id: allow-registration-notices-diff
     type: allow_diff_path
     severity: info
     config:
-      path: /reports/example.com/inspect/dns/*
+      path: /reports/example.com/inspect/registration/object/notices

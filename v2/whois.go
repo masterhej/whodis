@@ -4,17 +4,198 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	ianaWHOIS        = "whois.iana.org"
-	maximumWHOISData = 8 << 20
+	ianaWHOIS                 = "whois.iana.org"
+	maximumWHOISLine          = 1 << 20
+	maximumWHOISData          = 8 << 20
+	whoisReferralCacheTTL     = 24 * time.Hour
+	whoisReferralCacheMaxSize = 1024
 )
+
+type whoisReferralEntry struct {
+	endpoint string
+	expires  time.Time
+}
+
+type whoisReferralFlight struct {
+	done       chan struct{}
+	endpoint   string
+	err        error
+	waiters    int
+	finished   bool
+	generation uint64
+	cancel     context.CancelFunc
+}
+
+type whoisReferralCache struct {
+	mu         sync.Mutex
+	generation uint64
+	entries    map[string]whoisReferralEntry
+	inflight   map[string]*whoisReferralFlight
+	ttl        time.Duration
+	maxSize    int
+	now        func() time.Time
+}
+
+func newWHOISReferralCache() *whoisReferralCache {
+	return &whoisReferralCache{
+		entries:  make(map[string]whoisReferralEntry),
+		inflight: make(map[string]*whoisReferralFlight),
+		ttl:      whoisReferralCacheTTL,
+		maxSize:  whoisReferralCacheMaxSize,
+	}
+}
+
+func (c *whoisReferralCache) currentTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *whoisReferralCache) setIfGeneration(generation uint64, key, endpoint string) {
+	if c == nil || key == "" || endpoint == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if generation != c.generation {
+		return
+	}
+	now := c.currentTime()
+	if len(c.entries) >= c.maxSize {
+		c.pruneLocked(now)
+	}
+	c.entries[key] = whoisReferralEntry{endpoint: endpoint, expires: now.Add(c.ttl)}
+}
+
+func (c *whoisReferralCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.generation++
+	clear(c.entries)
+	clear(c.inflight)
+	c.mu.Unlock()
+}
+
+func (c *whoisReferralCache) pruneLocked(now time.Time) {
+	var oldestKey string
+	var oldestTime time.Time
+	for key, entry := range c.entries {
+		if !now.Before(entry.expires) {
+			delete(c.entries, key)
+			continue
+		}
+		if oldestKey == "" || entry.expires.Before(oldestTime) {
+			oldestKey = key
+			oldestTime = entry.expires
+		}
+	}
+	if len(c.entries) >= c.maxSize && oldestKey != "" {
+		delete(c.entries, oldestKey)
+	}
+}
+
+func (c *whoisReferralCache) resolve(ctx context.Context, key string, refresh bool, baseTimeout time.Duration, fetch func(context.Context) (string, error)) (string, error) {
+	if c == nil {
+		return fetch(ctx)
+	}
+	if refresh {
+		c.mu.Lock()
+		c.generation++
+		gen := c.generation
+		delete(c.entries, key)
+		delete(c.inflight, key)
+		c.mu.Unlock()
+		endpoint, err := fetch(ctx)
+		if err == nil {
+			c.setIfGeneration(gen, key, endpoint)
+		}
+		return endpoint, err
+	}
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok {
+		if c.currentTime().Before(entry.expires) {
+			c.mu.Unlock()
+			return entry.endpoint, nil
+		}
+		delete(c.entries, key)
+	}
+	flight, exists := c.inflight[key]
+	if exists {
+		flight.waiters++
+		c.mu.Unlock()
+	} else {
+		flightTimeout := baseTimeout
+		if flightTimeout <= 0 {
+			flightTimeout = defaultTimeout
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			if remaining := time.Until(deadline); remaining > flightTimeout {
+				flightTimeout = remaining
+			}
+		}
+		flightCtx, cancel := context.WithTimeout(context.Background(), flightTimeout)
+		flight = &whoisReferralFlight{
+			done:       make(chan struct{}),
+			waiters:    1,
+			generation: c.generation,
+			cancel:     cancel,
+		}
+		c.inflight[key] = flight
+		c.mu.Unlock()
+		go func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					flight.err = lookupError(ErrorProtocol, fmt.Sprintf("WHOIS discovery panic: %v", recovered), nil)
+				}
+				cancel()
+				c.mu.Lock()
+				flight.finished = true
+				if c.inflight[key] == flight {
+					delete(c.inflight, key)
+				}
+				c.mu.Unlock()
+				close(flight.done)
+			}()
+			endpoint, err := fetch(flightCtx)
+			flight.endpoint, flight.err = endpoint, err
+			if err == nil && flightCtx.Err() == nil {
+				c.setIfGeneration(flight.generation, key, endpoint)
+			}
+		}()
+	}
+
+	select {
+	case <-flight.done:
+		return flight.endpoint, cloneLookupError(flight.err)
+	case <-ctx.Done():
+		c.mu.Lock()
+		flight.waiters--
+		shouldCancel := flight.waiters == 0 && !flight.finished
+		if shouldCancel && c.inflight[key] == flight {
+			delete(c.inflight, key)
+		}
+		c.mu.Unlock()
+		if shouldCancel {
+			flight.cancel()
+		}
+		return "", contextLookupError("WHOIS discovery", ctx.Err())
+	}
+}
 
 type whoisAdapter struct{ client *Client }
 
@@ -31,13 +212,16 @@ func (a whoisAdapter) Lookup(ctx context.Context, target Target, route RouteDeci
 			return Object{}, sources, lookupError(ErrorProtocol, "WHOIS referral loop detected", nil)
 		}
 		seen[strings.ToLower(endpoint)] = true
-		raw, err := a.query(ctx, endpoint, whoisQuery(target), automatic)
+		raw, err := a.query(ctx, endpoint, whoisQueryForServer(target, endpoint), automatic)
 		if err != nil {
 			return Object{}, sources, err
 		}
 		document = parseWHOIS(raw)
-		sources = append(sources, Source{Protocol: ProtocolWHOIS, Endpoint: endpoint, Authority: endpoint, Raw: raw})
-		if whoisNotFound(raw) {
+		sources = append(sources, Source{Protocol: ProtocolWHOIS, Endpoint: endpoint, Authority: endpoint, Raw: document.Raw})
+		if document.Err != nil {
+			return Object{}, sources, document.Err
+		}
+		if whoisDocumentNotFound(document) {
 			return Object{}, sources, lookupError(ErrorNotFound, "registration object was not found by WHOIS authority", nil)
 		}
 		if rwhois := rwhoisReferral(document); rwhois != "" {
@@ -124,15 +308,35 @@ func contextLookupError(operation string, err error) error {
 	return lookupError(ErrorUnavailable, operation+" failed", err)
 }
 
-func (c *Client) discoverWHOIS(ctx context.Context, target Target) (RouteDecision, error) {
+func (c *Client) ianaWHOISEndpoint() string {
+	if c != nil && strings.TrimSpace(c.ianaWHOISServer) != "" {
+		return strings.TrimSpace(c.ianaWHOISServer)
+	}
+	return ianaWHOIS
+}
+
+func (c *Client) discoverWHOIS(ctx context.Context, target Target, refresh bool) (RouteDecision, error) {
+	query := ianaQuery(target)
+	key := strings.ToLower(query)
 	adapter := whoisAdapter{client: c}
-	raw, err := adapter.query(ctx, ianaWHOIS, ianaQuery(target), true)
+	fetch := func(queryCtx context.Context) (string, error) {
+		raw, err := adapter.query(queryCtx, c.ianaWHOISEndpoint(), query, true)
+		if err != nil {
+			return "", err
+		}
+		document := parseWHOIS(raw)
+		if document.Err != nil {
+			return "", document.Err
+		}
+		endpoint := whoisReferral(document)
+		if endpoint == "" {
+			return "", lookupError(ErrorDiscovery, "IANA did not publish a WHOIS referral for "+target.Canonical, nil)
+		}
+		return endpoint, nil
+	}
+	endpoint, err := c.whoisReferrals.resolve(ctx, key, refresh, c.timeout, fetch)
 	if err != nil {
 		return RouteDecision{}, err
-	}
-	endpoint := whoisReferral(parseWHOIS(raw))
-	if endpoint == "" {
-		return RouteDecision{}, lookupError(ErrorDiscovery, "IANA did not publish a WHOIS referral for "+target.Canonical, nil)
 	}
 	return RouteDecision{
 		Protocol: ProtocolWHOIS, Endpoint: endpoint, DiscoverySource: "IANA WHOIS referral", Reason: "no authoritative RDAP service was listed for target scope",
@@ -155,6 +359,35 @@ func whoisQuery(target Target) string {
 	return target.Canonical
 }
 
+func whoisQueryForServer(target Target, endpoint string) string {
+	host, _, _ := net.SplitHostPort(endpointWithPort(endpoint))
+	name := target.Canonical
+	switch strings.TrimSuffix(strings.ToLower(host), ".") {
+	case "whois.verisign-grs.com":
+		if target.Kind == KindDomain && (strings.HasSuffix(name, ".com") || strings.HasSuffix(name, ".net")) {
+			return "domain " + name
+		}
+	case "whois.denic.de":
+		if target.Kind == KindDomain && strings.HasSuffix(name, ".de") {
+			return "-T dn,ace " + name
+		}
+	case "whois.jprs.jp":
+		if target.Kind == KindDomain && strings.HasSuffix(name, ".jp") {
+			return name + "/e"
+		}
+	case "whois.arin.net":
+		if target.Kind == KindIP {
+			return "n + " + name
+		}
+		if target.Kind == KindASN {
+			return "a + " + name
+		}
+	}
+	// RIPE, APNIC, LACNIC and AFRINIC accept bare addresses and AS-prefixed
+	// numbers. Avoid provider flags on these and on user-selected servers.
+	return whoisQuery(target)
+}
+
 func ianaQuery(target Target) string {
 	if target.Kind == KindDomain {
 		parts := strings.Split(target.Canonical, ".")
@@ -166,28 +399,102 @@ func ianaQuery(target Target) string {
 type whoisDocument struct {
 	Raw    string
 	Fields map[string][]string
+	Blocks []map[string][]string
+	Err    error
+}
+
+func decodeWHOIS(raw string) string {
+	raw = strings.TrimPrefix(raw, "\ufeff")
+	if utf8.ValidString(raw) {
+		return raw
+	}
+	// Windows-1252 differs from Latin-1 only in the C1 range. Keep the
+	// Latin-1 code points for bytes undefined in Windows-1252.
+	const c1 = "€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ"
+	table := []rune(c1)
+	var decoded strings.Builder
+	decoded.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b >= 0x80 && b <= 0x9f {
+			decoded.WriteRune(table[b-0x80])
+		} else {
+			decoded.WriteRune(rune(b))
+		}
+	}
+	return decoded.String()
 }
 
 func parseWHOIS(raw string) whoisDocument {
+	raw = decodeWHOIS(raw)
 	document := whoisDocument{Raw: raw, Fields: map[string][]string{}}
 	scanner := bufio.NewScanner(strings.NewReader(raw))
-	scanner.Buffer(make([]byte, 4<<10), 1<<20)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "%") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
+	scanner.Buffer(make([]byte, 4<<10), maximumWHOISLine)
+	var block map[string][]string
+	var key string
+	var value strings.Builder
+	flush := func() {
+		if key != "" && value.Len() > 0 {
+			text := value.String()
+			document.Fields[key] = append(document.Fields[key], text)
+			if block != nil {
+				block[key] = append(block[key], text)
+			}
 		}
-		key, value, found := strings.Cut(line, ":")
-		if !found || strings.TrimSpace(value) == "" {
-			continue
-		}
-		key = compactKey(key)
-		document.Fields[key] = append(document.Fields[key], strings.TrimSpace(value))
+		key = ""
+		value.Reset()
 	}
+	for scanner.Scan() {
+		rawLine := scanner.Text()
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.ContainsAny(line[:1], "%#;") {
+			flush()
+			block = nil
+			continue
+		}
+		// Only RPSL blocks use indented values. Many domain registries
+		// indent every field, including the field name.
+		indented := strings.ContainsAny(rawLine[:1], " \t+")
+		if block != nil && key != "" && indented {
+			continuation := strings.TrimSpace(strings.TrimPrefix(line, "+"))
+			if continuation != "" && value.Len() > 0 {
+				value.WriteByte(' ')
+			}
+			value.WriteString(continuation)
+			continue
+		}
+		flush()
+		field, text, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		key = compactKey(field)
+		if block == nil && !indented && isRPSLField(key) {
+			block = make(map[string][]string)
+			document.Blocks = append(document.Blocks, block)
+		}
+		value.WriteString(strings.TrimSpace(text))
+	}
+	flush()
 	for key, values := range document.Fields {
 		document.Fields[key] = distinctFields(values)
 	}
+	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			document.Err = lookupError(ErrorProtocol, "WHOIS response line exceeded 1 MiB", err)
+		} else {
+			document.Err = lookupError(ErrorProtocol, "could not parse WHOIS response", err)
+		}
+	}
 	return document
+}
+
+func isRPSLField(key string) bool {
+	switch key {
+	case "inetnum", "inet6num", "autnum", "route", "route6", "role", "person", "organisation", "mntner", "descr", "abusemailbox":
+		return true
+	}
+	return false
 }
 
 func compactKey(value string) string {
@@ -208,23 +515,24 @@ func firstField(document whoisDocument, keys ...string) string {
 func allFields(document whoisDocument, keys ...string) []string {
 	var output []string
 	for _, key := range keys {
-		for _, value := range document.Fields[compactKey(key)] {
-			output = append(output, value)
-		}
+		output = append(output, document.Fields[compactKey(key)]...)
 	}
 	return distinctFields(output)
 }
 
 func whoisReferral(document whoisDocument) string {
-	value := firstField(document, "whois", "whois server", "referralserver", "refer", "referto")
+	value := firstField(document, "whois", "whois server", "registrar whois server", "referralserver", "refer", "referto")
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return ""
 	}
-	if strings.HasPrefix(strings.ToLower(value), "rwhois://") {
+	lower := strings.ToLower(value)
+	if strings.HasPrefix(lower, "rwhois://") {
 		return ""
 	}
-	value = strings.TrimPrefix(value, "whois://")
+	if strings.HasPrefix(lower, "whois://") {
+		value = value[len("whois://"):]
+	}
 	value = strings.TrimSuffix(value, "/")
 	if strings.ContainsAny(value, " \t/") {
 		return ""
@@ -247,46 +555,190 @@ func rwhoisReferral(document whoisDocument) string {
 	return ""
 }
 
+type rwhoisProbeOutcome int
+
+const (
+	rwhoisProbeTransientFailure rwhoisProbeOutcome = iota
+	rwhoisProbeDefinitiveNone
+	rwhoisProbeFound
+)
+
 // probeRWHOISReferral follows ordinary WHOIS referrals only long enough to
 // find an advertised RWhois authority. It is deliberately best-effort: it is
-// used to enrich an already-successful RDAP response.
-func (a whoisAdapter) probeRWHOISReferral(ctx context.Context, target Target, endpoint string) (Object, []Source, string, bool) {
+// used to enrich an already-successful RDAP response, distinguishing a
+// definitive no-referral WHOIS response from a transient probe failure.
+func (a whoisAdapter) probeRWHOISReferral(ctx context.Context, target Target, endpoint string) (Object, []Source, string, rwhoisProbeOutcome) {
 	seen := map[string]bool{}
 	var sources []Source
 	for hop := 0; hop < 4; hop++ {
 		if seen[strings.ToLower(endpoint)] {
-			return Object{}, nil, "", false
+			return Object{}, nil, "", rwhoisProbeTransientFailure
 		}
 		seen[strings.ToLower(endpoint)] = true
-		raw, err := a.query(ctx, endpoint, whoisQuery(target), true)
-		if err != nil || whoisNotFound(raw) {
-			return Object{}, nil, "", false
+		raw, err := a.query(ctx, endpoint, whoisQueryForServer(target, endpoint), true)
+		if err != nil {
+			return Object{}, nil, "", rwhoisProbeTransientFailure
 		}
 		document := parseWHOIS(raw)
-		sources = append(sources, Source{Protocol: ProtocolWHOIS, Endpoint: endpoint, Authority: endpoint, Raw: raw})
+		if document.Err != nil {
+			return Object{}, nil, "", rwhoisProbeTransientFailure
+		}
+		if whoisDocumentNotFound(document) {
+			return Object{}, nil, "", rwhoisProbeDefinitiveNone
+		}
+		sources = append(sources, Source{Protocol: ProtocolWHOIS, Endpoint: endpoint, Authority: endpoint, Raw: document.Raw})
 		if referral := rwhoisReferral(document); referral != "" {
-			return normalizeWHOIS(target, document), sources, referral, true
+			return normalizeWHOIS(target, document), sources, referral, rwhoisProbeFound
 		}
 		referral := whoisReferral(document)
 		if referral == "" || strings.EqualFold(referral, endpoint) {
-			return Object{}, nil, "", false
+			if len(document.Fields) == 0 {
+				return Object{}, nil, "", rwhoisProbeTransientFailure
+			}
+			return Object{}, nil, "", rwhoisProbeDefinitiveNone
 		}
 		endpoint = referral
 	}
-	return Object{}, nil, "", false
+	return Object{}, nil, "", rwhoisProbeTransientFailure
 }
 
 func whoisNotFound(raw string) bool {
-	lower := strings.ToLower(raw)
-	phrases := []string{
-		"no match for", "no entries found", "no data found", "domain not found", "not found in database", "status: available",
+	return whoisDocumentNotFound(parseWHOIS(raw))
+}
+
+func whoisDocumentNotFound(document whoisDocument) bool {
+	if hasPositiveWHOISFields(document) {
+		return false
 	}
-	for _, phrase := range phrases {
-		if strings.Contains(lower, phrase) {
+	for _, status := range allFields(document, "status") {
+		if strings.EqualFold(status, "available") || strings.EqualFold(status, "free") {
+			return true
+		}
+	}
+	scanner := bufio.NewScanner(strings.NewReader(document.Raw))
+	scanner.Buffer(make([]byte, 4<<10), maximumWHOISLine)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "%error:101:") {
+			return true
+		}
+		if strings.HasPrefix(line, "%") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if isWHOISNotFoundLine(lower) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasPositiveWHOISFields(document whoisDocument) bool {
+	return firstField(document,
+		"domain name",
+		"registrar",
+		"sponsoring registrar",
+		"creation date",
+		"created",
+		"registered",
+		"registration date",
+		"registry domain id",
+		"name server",
+		"nserver",
+		"netrange",
+		"inetnum",
+		"inet6num",
+		"netname",
+		"network name",
+		"cidr",
+		"route",
+		"route6",
+		"aut-num",
+		"asnumber",
+		"asname",
+	) != ""
+}
+
+func isWHOISNotFoundLine(lower string) bool {
+	if lower == "not found" || lower == "not found." || lower == "no match" || lower == "no match." || lower == "no match!!" {
+		return true
+	}
+	prefixes := []string{
+		"no match for",
+		"no match found",
+		"no entries found",
+		"no data found",
+		"domain not found",
+		"not found in database",
+		"not found:",
+		"no matching record",
+		"object does not exist",
+		"the queried object does not exist",
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// Prefer the most specific allocation containing the requested network.
+// Routes and contact blocks remain available through the full document.
+func primaryWHOISBlock(target Target, document whoisDocument) whoisDocument {
+	first, last, ip := targetAddressRange(target.Canonical)
+	var bestStart, bestEnd netip.Addr
+	selected := document
+	for _, fields := range document.Blocks {
+		block := whoisDocument{Fields: fields}
+		if target.Kind == KindASN && strings.EqualFold(firstField(block, "aut-num"), "AS"+target.Canonical) {
+			return block
+		}
+		if !ip {
+			continue
+		}
+		start, end, ok := whoisRange(firstField(block, "inetnum", "inet6num"))
+		if !ok || start.BitLen() != first.BitLen() || first.Less(start) || end.Less(last) {
+			continue
+		}
+		if !bestStart.IsValid() || (!start.Less(bestStart) && !bestEnd.Less(end)) {
+			selected, bestStart, bestEnd = block, start, end
+		}
+	}
+	return selected
+}
+
+func whoisRange(value string) (netip.Addr, netip.Addr, bool) {
+	left, right, ranged := strings.Cut(value, "-")
+	if !ranged {
+		return targetAddressRange(value)
+	}
+	start, e1 := netip.ParseAddr(strings.TrimSpace(left))
+	end, e2 := netip.ParseAddr(strings.TrimSpace(right))
+	return start, end, e1 == nil && e2 == nil && start.Zone() == "" && end.Zone() == "" && start.BitLen() == end.BitLen() && !end.Less(start)
+}
+
+// Cover even non-aligned inetnum ranges without including outside addresses.
+func rangeCIDRs(first, last netip.Addr) []string {
+	var result []string
+	for first.IsValid() && !last.Less(first) {
+		bits := first.BitLen()
+		end := first
+		for bits > 0 {
+			start, next := prefixAddressRange(netip.PrefixFrom(first, bits-1))
+			if start != first || last.Less(next) {
+				break
+			}
+			bits--
+			end = next
+		}
+		result = append(result, netip.PrefixFrom(first, bits).String())
+		first = end.Next()
+	}
+	return result
 }
 
 func normalizeWHOIS(target Target, document whoisDocument) Object {
@@ -294,6 +746,7 @@ func normalizeWHOIS(target Target, document whoisDocument) Object {
 	for key, values := range document.Fields {
 		object.Extras[key] = append([]string(nil), values...)
 	}
+	primary := primaryWHOISBlock(target, document)
 	switch target.Kind {
 	case KindDomain:
 		object.Name = firstField(document, "domain name", "domain", "domainname")
@@ -303,21 +756,34 @@ func normalizeWHOIS(target Target, document whoisDocument) Object {
 		object.Status = allFields(document, "domain status", "status")
 		object.Nameservers = allFields(document, "name server", "nameserver", "nserver")
 	case KindIP:
-		object.Name = firstField(document, "netname", "network name", "name")
-		object.Handle = firstField(document, "netrange", "inetnum", "network")
-		object.StartAddress = firstField(document, "netrange", "inetnum", "start address")
-		object.EndAddress = firstField(document, "end address")
-		object.CIDR = allFields(document, "cidr", "route", "route6")
-		object.Country = firstField(document, "country")
-		object.NetworkType = firstField(document, "nettype", "type", "status")
+		object.Name = firstField(primary, "netname", "network name", "name")
+		object.Handle = firstField(primary, "netrange", "inetnum", "inet6num", "network")
+		object.StartAddress = firstField(primary, "start address")
+		object.EndAddress = firstField(primary, "end address")
+		object.Country = firstField(primary, "country")
+		object.NetworkType = firstField(primary, "nettype", "type", "status")
+		if first, last, ok := whoisRange(object.Handle); ok {
+			object.StartAddress, object.EndAddress = first.String(), last.String()
+			object.CIDR = rangeCIDRs(first, last)
+		}
 	case KindASN:
 		object.ASN = "AS" + target.Canonical
-		object.ASNName = firstField(document, "asname", "autnum", "name")
+		object.ASNName = firstField(primary, "asname", "autnum", "name")
 		object.Name = object.ASNName
-		object.ASNType = firstField(document, "type")
-		object.Country = firstField(document, "country")
+		object.ASNType = firstField(primary, "type")
+		object.Country = firstField(primary, "country")
 	}
-	object.Events = append(object.Events, whoisEvents(document)...)
+	if target.Kind == KindASN || target.Kind == KindIP {
+		autnum := firstField(primary, "aut-num")
+		if target.Kind == KindIP {
+			autnum = firstField(document, "aut-num")
+		}
+		if n, ok, err := parsePrefixedASN(autnum); ok && err == nil {
+			object.ASN = "AS" + n
+		}
+		object.CIDR = distinctFields(append(object.CIDR, allFields(document, "cidr", "route", "route6")...))
+	}
+	object.Events = append(object.Events, whoisEvents(primary)...)
 	object.Entities = whoisEntities(document)
 	if len(object.Extras) == 0 {
 		object.Extras = nil
@@ -331,13 +797,13 @@ func whoisEvents(document whoisDocument) []Event {
 		keys   []string
 	}{
 		{"registration", []string{"creation date", "created", "registered", "registration date"}},
-		{"last changed", []string{"updated date", "last updated", "changed"}},
+		{"last changed", []string{"updated date", "last updated", "changed", "last-modified"}},
 		{"expiration", []string{"registry expiry date", "expiration date", "expiry date", "expires"}},
 	}
 	var events []Event
 	for _, group := range groups {
 		for _, date := range allFields(document, group.keys...) {
-			events = append(events, Event{Action: group.action, Date: date})
+			events = append(events, registrationEvent(group.action, date, ProtocolWHOIS))
 		}
 	}
 	return events
@@ -356,6 +822,9 @@ func whoisEntities(document whoisDocument) []Entity {
 		if name != "" || organization != "" || email != "" || phone != "" {
 			entities = append(entities, Entity{Roles: []string{item.role}, Name: name, Organization: organization, Email: email, Phone: phone})
 		}
+	}
+	for _, email := range allFields(document, "abuse-mailbox") {
+		entities = append(entities, Entity{Roles: []string{"abuse"}, Email: email})
 	}
 	if registrar := firstField(document, "registrar"); registrar != "" {
 		entities = append(entities, Entity{Roles: []string{"registrar"}, Name: registrar})

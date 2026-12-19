@@ -113,6 +113,7 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 			"Unicode", distinctDashboardValue(object.UnicodeName, object.Name),
 			"Handle", object.Handle,
 			"Registrar", object.Registrar,
+			"Registrar IANA ID", object.RegistrarIANAID,
 			"Registry", object.Registry,
 			"Type", object.NetworkType,
 			"Range", joinRange(object.StartAddress, object.EndAddress),
@@ -121,6 +122,7 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 			"ASN", object.ASN,
 			"ASN name", distinctDashboardValue(object.ASNName, object.Name),
 			"ASN type", object.ASNType,
+			"Redactions", redactionSummary(object.Redactions),
 		)
 		if len(rows) > 0 || len(statusBadges) > 0 {
 			panels = append(panels, dashboardPanel{title: "Network", kind: panelRows, role: panelPrimary, badges: statusBadges, rows: rows})
@@ -136,11 +138,13 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 			"Type", object.ASNType,
 			"Handle", distinctASNHandle(object.Handle, asn),
 			"Registrar", object.Registrar,
+			"Registrar IANA ID", object.RegistrarIANAID,
 			"Registry", object.Registry,
 			"Network", object.NetworkType,
 			"Range", joinRange(object.StartAddress, object.EndAddress),
 			"CIDR", strings.Join(uniqueFold(object.CIDR), ", "),
 			"Country", object.Country,
+			"Redactions", redactionSummary(object.Redactions),
 		)
 		if len(rows) > 0 || len(statusBadges) > 0 {
 			panels = append(panels, dashboardPanel{title: "ASN", kind: panelRows, role: panelPrimary, badges: statusBadges, rows: rows})
@@ -155,6 +159,7 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 			"Unicode", unicodeName,
 			"Handle", object.Handle,
 			"Registrar", object.Registrar,
+			"Registrar IANA ID", object.RegistrarIANAID,
 			"Registry", object.Registry,
 			"Network", object.NetworkType,
 			"Range", joinRange(object.StartAddress, object.EndAddress),
@@ -163,6 +168,7 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 			"ASN", object.ASN,
 			"ASN name", distinctDashboardValue(object.ASNName, object.Name),
 			"ASN type", object.ASNType,
+			"Redactions", redactionSummary(object.Redactions),
 		)
 		if len(rows) > 0 || len(statusBadges) > 0 {
 			panels = append(panels, dashboardPanel{title: "Registration", kind: panelRows, role: panelPrimary, badges: statusBadges, rows: rows})
@@ -179,7 +185,7 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 	}
 
 	nameservers := displayNameservers(result)
-	dnsRows := dashboardRows("DNSSEC", object.DNSSEC)
+	dnsRows := dashboardRows("DNSSEC", object.DNSSEC, "RDAP secure DNS", rdapSecureDNSSummary(object.SecureDNS))
 	var dnsRecords []DNSRecord
 	if result.DNS != nil {
 		dnsRecords = uniqueDNSRecords(result.DNS.Records)
@@ -217,7 +223,7 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 		fullWidth = append(fullWidth, dashboardPanel{title: title, kind: panelDNSRecords, records: dnsRecords})
 	}
 
-	contacts := consolidateContacts(object.Entities)
+	contacts := consolidateContacts(flattenEntities(object.Entities))
 	if len(contacts) > 0 {
 		rows := make([]dashboardRow, 0, len(contacts))
 		for _, contact := range contacts {
@@ -248,6 +254,9 @@ func buildDashboard(result LookupResult, details bool) dashboardView {
 			label: "Fallback",
 			value: strings.ToUpper(string(result.FallbackFrom.Protocol)) + " → " + strings.ToUpper(string(result.Route.Protocol)),
 		})
+	}
+	if details && len(object.ParentLinks) > 0 {
+		sourceRows = append(sourceRows, dashboardRow{label: "Parent links", value: strings.Join(object.ParentLinks, "; ")})
 	}
 	if len(notices) > 0 {
 		value := fmt.Sprintf("%d hidden · use --details", len(notices))

@@ -2,10 +2,13 @@ package audit
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -612,5 +615,1220 @@ func TestWholeInspectFailureIsUncertain(t *testing.T) {
 	diff, err := Diff(before, after, DiffOptions{})
 	if err != nil || len(diff.Changes) != 0 || len(diff.Warnings) == 0 {
 		t.Fatalf("diff %#v, %v", diff, err)
+	}
+}
+
+func TestRequiredDNSSECValidationAndBackwardCompatibility(t *testing.T) {
+	if err := ValidatePolicy(Policy{
+		SchemaVersion: PolicySchemaVersion,
+		Rules: []Rule{{
+			ID:       "bad-validation-state",
+			Type:     "required_dnssec_validation",
+			Severity: whodis.SeverityError,
+			Config:   json.RawMessage(`{"state":"signed"}`),
+		}},
+	}); err == nil {
+		t.Fatal("ValidatePolicy accepted invalid required_dnssec_validation state")
+	}
+
+	makeReport := func(regDNSSEC string, messageStates ...string) whodis.Report {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.Registration.Object.DNSSEC = regDNSSEC
+		report.DNS.Messages = nil
+		for _, state := range messageStates {
+			report.DNS.Messages = append(report.DNS.Messages, whodis.DNSMessage{Name: "example.test", Type: "A", Rcode: "NOERROR", DNSSEC: state})
+		}
+		return report
+	}
+
+	cases := []struct {
+		name     string
+		ruleType string
+		state    string
+		report   whodis.Report
+		want     CheckStatus
+	}{
+		{"validation secure passes with secure and indeterminate", "required_dnssec_validation", "secure", makeReport("unsigned", "indeterminate", "secure"), CheckPass},
+		{"validation secure fails when any bogus present", "required_dnssec_validation", "secure", makeReport("signed", "secure", "bogus"), CheckFail},
+		{"validation secure fails when insecure", "required_dnssec_validation", "secure", makeReport("signed", "insecure"), CheckFail},
+		{"validation insecure passes when insecure", "required_dnssec_validation", "insecure", makeReport("", "insecure"), CheckPass},
+		{"validation bogus passes when bogus expected", "required_dnssec_validation", "bogus", makeReport("", "bogus"), CheckPass},
+		{"validation indeterminate passes when indeterminate expected", "required_dnssec_validation", "indeterminate", makeReport("", "indeterminate"), CheckPass},
+		{"validation unknown when no messages", "required_dnssec_validation", "secure", makeReport("signed"), CheckUnknown},
+		{"validation unknown when messages lack dnssec state", "required_dnssec_validation", "secure", makeReport("signed", ""), CheckUnknown},
+		{"legacy required_dnssec signed passes", "required_dnssec", "signed", makeReport("signed"), CheckPass},
+		{"legacy required_dnssec unsigned fails when signed", "required_dnssec", "unsigned", makeReport("signed"), CheckFail},
+		{"required_dnssec secure evaluates local validation pass", "required_dnssec", "secure", makeReport("unsigned", "secure"), CheckPass},
+		{"required_dnssec secure evaluates local validation bogus fail", "required_dnssec", "secure", makeReport("signed", "secure", "bogus"), CheckFail},
+		{"required_dnssec secure returns unknown without messages", "required_dnssec", "secure", makeReport("signed"), CheckUnknown},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := Rule{ID: "dnssec-rule", Type: tc.ruleType, Severity: whodis.SeverityError, Config: json.RawMessage(`{"state":"` + tc.state + `"}`)}
+			if err := validateRuleConfig(rule); err != nil {
+				t.Fatalf("validateRuleConfig(%s): %v", tc.ruleType, err)
+			}
+			got := evaluateCustomRule(tc.report, rule)
+			if got.Status != tc.want {
+				t.Fatalf("got %s (%s), want %s", got.Status, got.Message, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequiredDNSRecordUnknownOnIncompleteInventory(t *testing.T) {
+	rule := Rule{ID: "mx-check", Type: "expected_mx", Severity: whodis.SeverityError, Config: json.RawMessage(`{"value":"mail.example.test"}`)}
+	nsRule := Rule{ID: "ns-check", Type: "expected_nameserver", Severity: whodis.SeverityError, Config: json.RawMessage(`{"value":"ns1.example.test"}`)}
+
+	t.Run("dns operation error causes unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.Errors = []whodis.OperationError{{Operation: whodis.OperationDNSInventory, Provider: "dns", Kind: whodis.ErrorUnavailable, Message: "resolver timed out"}}
+		got := evaluateCustomRule(report, rule)
+		if got.Status != CheckUnknown || got.Evidence["reason"] != "resolver timed out" {
+			t.Fatalf("got %#v, want unknown with reason evidence", got)
+		}
+	})
+
+	t.Run("nil dns with dns operation error surfaces reason evidence", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.DNS = nil
+		report.Errors = []whodis.OperationError{{Operation: whodis.OperationDNSInventory, Provider: "dns", Kind: whodis.ErrorUnavailable, Message: "resolver timed out"}}
+		got := evaluateCustomRule(report, rule)
+		if got.Status != CheckUnknown || got.Evidence["reason"] != "resolver timed out" {
+			t.Fatalf("got %#v, want unknown with reason evidence", got)
+		}
+	})
+
+	t.Run("nil inventory with dns message error surfaces reason evidence", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.DNS.Inventory = nil
+		report.DNS.Messages = []whodis.DNSMessage{{Name: "example.test", Type: "MX", Error: "i/o timeout"}}
+		got := evaluateCustomRule(report, rule)
+		if got.Status != CheckUnknown || got.Evidence["reason"] != "i/o timeout" {
+			t.Fatalf("got %#v, want unknown with reason evidence", got)
+		}
+	})
+
+	t.Run("errored dns message causes unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{{Name: "example.test", Type: "MX", Error: "i/o timeout"}}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckUnknown {
+			t.Fatalf("got %s, want unknown", got.Status)
+		}
+	})
+
+	t.Run("servfail dns message causes unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{{Name: "example.test", Type: "MX", Rcode: "SERVFAIL"}}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckUnknown {
+			t.Fatalf("got %s, want unknown", got.Status)
+		}
+	})
+
+	t.Run("partial inventory with warning-only dns failure causes unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Warnings = []string{"2 of 40 DNS inventory queries failed"}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckUnknown {
+			t.Fatalf("missing MX with dns.Warnings got %s (%s), want unknown", got.Status, got.Message)
+		}
+		if got := evaluateCustomRule(report, nsRule); got.Status != CheckPass {
+			t.Fatalf("present NS with dns.Warnings got %s, want pass", got.Status)
+		}
+	})
+
+	t.Run("partial inventory with inventory.Warnings failure causes unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Inventory.Warnings = []string{"DNS query example.test MX failed: SERVFAIL"}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckUnknown {
+			t.Fatalf("missing MX with inventory.Warnings got %s, want unknown", got.Status)
+		}
+	})
+
+	t.Run("diagnosis warning-only inventory timeout causes unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.Diagnosis = &whodis.DiagnosisReport{
+			DNS:      report.DNS,
+			Warnings: []string{"context deadline exceeded"},
+		}
+		report.DNS = nil
+		if got := evaluateCustomRule(report, rule); got.Status != CheckUnknown {
+			t.Fatalf("missing MX with diagnosis warning got %s, want unknown", got.Status)
+		}
+	})
+
+	t.Run("benign wildcard and non-dns diagnosis warnings still fail missing record", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Warnings = []string{"wildcard DNS answers detected during discovery"}
+		report.Errors = []whodis.OperationError{{Operation: whodis.OperationRegistration, Provider: "registration", Kind: whodis.ErrorUnavailable, Message: "whois unavailable"}}
+		report.Diagnosis = &whodis.DiagnosisReport{
+			DNS:      report.DNS,
+			Warnings: []string{"MTA-STS policy fetch failed: context deadline exceeded"},
+		}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckFail {
+			t.Fatalf("missing MX with non-failure warnings got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+}
+
+func TestRequiredDNSRecordResolverFallbackCorrelation(t *testing.T) {
+	mxRule := Rule{ID: "mx-check", Type: "expected_mx", Severity: whodis.SeverityError, Config: json.RawMessage(`{"value":"mail.example.test"}`)}
+
+	t.Run("timeout then NOERROR fallback for target returns fail for missing record", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{
+			{Name: "EXAMPLE.TEST.", Type: "mx", Resolver: "1.1.1.1", Error: "i/o timeout"},
+			{Name: "example.test", Type: "MX", Resolver: "8.8.8.8", Rcode: "NOERROR"},
+		}
+		if got := evaluateCustomRule(report, mxRule); got.Status != CheckFail {
+			t.Fatalf("got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+
+	t.Run("SERVFAIL then NXDOMAIN fallback for target returns fail even with empty inventory", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{}).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{
+			{Name: "example.test", Type: "MX", Resolver: "1.1.1.1", Rcode: "SERVFAIL"},
+			{Name: "example.test.", Type: "MX", Resolver: "8.8.8.8", Rcode: "NXDOMAIN"},
+		}
+		if got := evaluateCustomRule(report, mxRule); got.Status != CheckFail {
+			t.Fatalf("got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+
+	t.Run("recovered fallback on unrelated question does not suppress fail", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{
+			{Name: "example.test", Type: "A", Resolver: "1.1.1.1", Error: "i/o timeout"},
+			{Name: "example.test", Type: "A", Resolver: "8.8.8.8", Rcode: "NOERROR"},
+		}
+		if got := evaluateCustomRule(report, mxRule); got.Status != CheckFail {
+			t.Fatalf("got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+
+	t.Run("usable target response still returns fail when unrelated question failed", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{
+			{Name: "www.example.test", Type: "AAAA", Resolver: "1.1.1.1", Error: "i/o timeout"},
+			{Name: "example.test", Type: "MX", Resolver: "1.1.1.1", Rcode: "NOERROR"},
+		}
+		if got := evaluateCustomRule(report, mxRule); got.Status != CheckFail {
+			t.Fatalf("got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+
+	t.Run("unrecovered target failures still return unknown when another question succeeded", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{
+			{Name: "example.test", Type: "A", Resolver: "1.1.1.1", Rcode: "NOERROR"},
+			{Name: "example.test", Type: "MX", Resolver: "1.1.1.1", Error: "i/o timeout"},
+			{Name: "example.test", Type: "MX", Resolver: "8.8.8.8", Rcode: "SERVFAIL"},
+		}
+		got := evaluateCustomRule(report, mxRule)
+		if got.Status != CheckUnknown || got.Evidence["reason"] != "i/o timeout" {
+			t.Fatalf("got %#v, want unknown with i/o timeout reason", got)
+		}
+	})
+
+	t.Run("unrecovered unrelated failure with no usable target response returns unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		report.DNS.Messages = []whodis.DNSMessage{
+			{Name: "www.example.test", Type: "AAAA", Resolver: "1.1.1.1", Error: "i/o timeout"},
+		}
+		got := evaluateCustomRule(report, mxRule)
+		if got.Status != CheckUnknown || got.Evidence["reason"] != "i/o timeout" {
+			t.Fatalf("got %#v, want unknown with i/o timeout reason", got)
+		}
+	})
+}
+
+func TestRequiredDNSRecordQueryModeAndWarningPrecedence(t *testing.T) {
+	mxRule := Rule{ID: "mx-check", Type: "expected_mx", Severity: whodis.SeverityError, Config: json.RawMessage(`{"value":"mail.example.test"}`)}
+	txtRule := Rule{ID: "spf-check", Type: "required_dns_record", Severity: whodis.SeverityWarning, Config: json.RawMessage(`{"type":"TXT","value":"v=spf1 -all"}`)}
+	subject := whodis.Subject{Original: "example.test", Canonical: "example.test", Kind: whodis.SubjectDNSName}
+
+	makeQueryReport := func(messages ...whodis.DNSMessage) whodis.Report {
+		return whodis.Report{
+			SchemaVersion: whodis.ReportSchemaVersion,
+			Operation:     whodis.OperationDNSQuery,
+			Subject:       subject,
+			ObservedAt:    time.Now().UTC(),
+			DNS: &whodis.DNSOperationResult{
+				Mode:     "query",
+				Messages: messages,
+			},
+		}
+	}
+
+	t.Run("query-mode nil inventory passes when record found in usable message answer", func(t *testing.T) {
+		report := makeQueryReport(
+			whodis.DNSMessage{
+				Name:   "example.test",
+				Type:   "MX",
+				Rcode:  "NOERROR",
+				Answer: []whodis.DNSRecord{{Name: "example.test.", Type: "MX", Value: "10 mail.example.test."}},
+			},
+			whodis.DNSMessage{
+				Name:   "example.test",
+				Type:   "TXT",
+				Rcode:  "NOERROR",
+				Answer: []whodis.DNSRecord{{Name: "example.test", Type: "TXT", Value: "v=spf1 -all"}},
+			},
+		)
+		if got := evaluateCustomRule(report, mxRule); got.Status != CheckPass {
+			t.Fatalf("mx query pass got %s (%s), want pass", got.Status, got.Message)
+		}
+		if got := evaluateCustomRule(report, txtRule); got.Status != CheckPass {
+			t.Fatalf("txt query pass got %s (%s), want pass", got.Status, got.Message)
+		}
+	})
+
+	t.Run("query-mode nil inventory fails when usable NOERROR or NXDOMAIN proves absence", func(t *testing.T) {
+		noDataReport := makeQueryReport(whodis.DNSMessage{Name: "example.test", Type: "MX", Rcode: "NOERROR"})
+		if got := evaluateCustomRule(noDataReport, mxRule); got.Status != CheckFail {
+			t.Fatalf("NOERROR empty answer got %s (%s), want fail", got.Status, got.Message)
+		}
+
+		wrongValueReport := makeQueryReport(whodis.DNSMessage{
+			Name:   "example.test",
+			Type:   "MX",
+			Rcode:  "NOERROR",
+			Answer: []whodis.DNSRecord{{Name: "example.test", Type: "MX", Value: "10 other.example.test"}},
+		})
+		if got := evaluateCustomRule(wrongValueReport, mxRule); got.Status != CheckFail {
+			t.Fatalf("NOERROR non-matching answer got %s (%s), want fail", got.Status, got.Message)
+		}
+
+		nxdomainReport := makeQueryReport(whodis.DNSMessage{Name: "example.test", Type: "MX", Rcode: "NXDOMAIN"})
+		if got := evaluateCustomRule(nxdomainReport, mxRule); got.Status != CheckFail {
+			t.Fatalf("NXDOMAIN got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+
+	t.Run("query-mode nil inventory returns unknown when only unrelated record type was queried", func(t *testing.T) {
+		report := makeQueryReport(whodis.DNSMessage{
+			Name:   "example.test",
+			Type:   "A",
+			Rcode:  "NOERROR",
+			Answer: []whodis.DNSRecord{{Name: "example.test", Type: "A", Value: "192.0.2.1"}},
+		})
+		if got := evaluateCustomRule(report, mxRule); got.Status != CheckUnknown {
+			t.Fatalf("unrelated query type got %s (%s), want unknown", got.Status, got.Message)
+		}
+	})
+
+	t.Run("usable target message is not overridden by unrelated diagnosis warnings or non-DNS diagnose errors", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			warnings []string
+			dnsWarns []string
+			errors   []whodis.OperationError
+		}{
+			{
+				name:     "no DNSSEC warning",
+				warnings: []string{"no DNSSEC"},
+				dnsWarns: []string{"no DNSSEC"},
+			},
+			{
+				name:     "TLS handshake deadline exceeded warning",
+				warnings: []string{"TLS handshake deadline exceeded"},
+			},
+			{
+				name:     "generic context deadline exceeded diagnosis warning",
+				warnings: []string{"context deadline exceeded"},
+			},
+			{
+				name:   "non-DNS diagnose provider error",
+				errors: []whodis.OperationError{{Operation: whodis.OperationDiagnose, Provider: "diagnose", Kind: whodis.ErrorUnavailable, Message: "HTTP/TLS diagnosis failed"}},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+				report.Operation = whodis.OperationDiagnose
+				report.DNS.Messages = []whodis.DNSMessage{{Name: "example.test", Type: "MX", Rcode: "NOERROR"}}
+				report.DNS.Warnings = tc.dnsWarns
+				report.Diagnosis = &whodis.DiagnosisReport{
+					DNS:      report.DNS,
+					Warnings: tc.warnings,
+				}
+				report.DNS = nil
+				report.Errors = tc.errors
+				if got := evaluateCustomRule(report, mxRule); got.Status != CheckFail {
+					t.Fatalf("got %s (%s), want fail", got.Status, got.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("usable target MX message short-circuits DNS operation errors", func(t *testing.T) {
+		inventoryReport := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+		inventoryReport.DNS.Messages = []whodis.DNSMessage{
+			{Name: "example.test", Type: "MX", Rcode: "NOERROR"},
+		}
+		inventoryReport.Errors = []whodis.OperationError{
+			{Operation: whodis.OperationDNSInventory, Provider: "dns", Kind: whodis.ErrorUnavailable, Message: "AAAA query timed out"},
+		}
+		if got := evaluateCustomRule(inventoryReport, mxRule); got.Status != CheckFail {
+			t.Fatalf("NOERROR MX with DNS inventory OperationError got %s (%s), want fail", got.Status, got.Message)
+		}
+
+		queryReport := makeQueryReport(whodis.DNSMessage{
+			Name:  "example.test",
+			Type:  "MX",
+			Rcode: "NXDOMAIN",
+		})
+		queryReport.Errors = []whodis.OperationError{
+			{Operation: whodis.OperationDNSQuery, Provider: "dns", Kind: whodis.ErrorUnavailable, Message: "TXT query failed"},
+		}
+		if got := evaluateCustomRule(queryReport, mxRule); got.Status != CheckFail {
+			t.Fatalf("NXDOMAIN MX with DNS query OperationError got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+
+	t.Run("tightened warning classification ignores DNSSEC, no-error, and TLS warnings without target message", func(t *testing.T) {
+		benignWarnings := []struct {
+			name    string
+			warning string
+			fromDNS bool
+		}{
+			{"no DNSSEC in DNS warnings", "no DNSSEC", true},
+			{"no DNSKEY in DNS warnings", "no DNSKEY found for zone", true},
+			{"no error in DNS warnings", "DNS query returned no error", true},
+			{"DNSSEC validation failed in DNS warnings", "DNSSEC validation failed: bogus signature", true},
+			{"no DNSSEC in diagnosis warnings", "no DNSSEC", false},
+			{"TLS handshake deadline exceeded in diagnosis warnings", "TLS handshake deadline exceeded", false},
+			{"HTTP probe timed out in diagnosis warnings", "HTTP probe timed out", false},
+		}
+		for _, tc := range benignWarnings {
+			t.Run(tc.name, func(t *testing.T) {
+				report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+				if tc.fromDNS {
+					report.DNS.Warnings = []string{tc.warning}
+				} else {
+					report.Diagnosis = &whodis.DiagnosisReport{DNS: report.DNS, Warnings: []string{tc.warning}}
+					report.DNS = nil
+				}
+				if got := evaluateCustomRule(report, mxRule); got.Status != CheckFail {
+					t.Fatalf("warning %q caused %s (%s), want fail", tc.warning, got.Status, got.Message)
+				}
+			})
+		}
+
+		incompleteWarnings := []struct {
+			name    string
+			warning string
+			fromDNS bool
+		}{
+			{"no DNS resolver", "no DNS resolver configured", true},
+			{"DNS query failed without rcode", "DNS query example.test MX failed: connection reset", true},
+			{"DNS query error", "DNS query error: dial udp failed", false},
+			{"diagnosis DoH https:// warning", `DNS query example.test MX failed: Get "https://dns.example/dns-query": context deadline exceeded`, false},
+			{"diagnosis DoT tls: warning", "DNS query example.test MX failed: tls: handshake timeout", false},
+			{"diagnosis delegation tls: warning", "delegation check failed: tls: handshake timeout", false},
+		}
+		for _, tc := range incompleteWarnings {
+			t.Run(tc.name, func(t *testing.T) {
+				report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+				if tc.fromDNS {
+					report.DNS.Warnings = []string{tc.warning}
+				} else {
+					report.Diagnosis = &whodis.DiagnosisReport{DNS: report.DNS, Warnings: []string{tc.warning}}
+					report.DNS = nil
+				}
+				if got := evaluateCustomRule(report, mxRule); got.Status != CheckUnknown {
+					t.Fatalf("warning %q caused %s (%s), want unknown", tc.warning, got.Status, got.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("non-DNS diagnose operation errors do not suppress fail without per-type message", func(t *testing.T) {
+		nonDNSErrors := []whodis.OperationError{
+			{Operation: whodis.OperationDiagnose, Provider: "diagnose", Kind: whodis.ErrorUnavailable, Message: "HTTP/TLS diagnosis failed"},
+			{Operation: whodis.OperationDiagnose, Provider: "", Kind: whodis.ErrorUnavailable, Message: "HTTPS probe timed out"},
+			{Operation: whodis.OperationDiagnose, Provider: "diagnose", Kind: whodis.ErrorUnavailable, Message: "SMTP banner probe failed"},
+			{Operation: whodis.OperationDiagnose, Provider: "diagnose", Kind: whodis.ErrorUnavailable, Message: "mail probe connection refused"},
+			{Operation: whodis.OperationDiagnose, Provider: "diagnose", Kind: whodis.ErrorUnavailable, Message: "path trace timed out"},
+		}
+		for _, opErr := range nonDNSErrors {
+			report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+			report.Operation = whodis.OperationDiagnose
+			report.DNS.Messages = nil
+			report.Diagnosis = &whodis.DiagnosisReport{DNS: report.DNS}
+			report.DNS = nil
+			report.Errors = []whodis.OperationError{opErr}
+			if got := evaluateCustomRule(report, mxRule); got.Status != CheckFail {
+				t.Fatalf("non-DNS diagnose error %q caused %s (%s), want fail", opErr.Message, got.Status, got.Message)
+			}
+		}
+
+		dnsDiagnoseErrors := []whodis.OperationError{
+			{Operation: whodis.OperationDiagnose, Provider: "diagnose", Kind: whodis.ErrorUnavailable, Message: `DNS inventory failed: Get "https://dns.example/dns-query": context deadline exceeded`},
+			{Operation: whodis.OperationDiagnose, Provider: "diagnose", Kind: whodis.ErrorUnavailable, Message: "resolver 1.1.1.1:853 failed: tls: handshake timeout"},
+			{Operation: whodis.OperationDiagnose, Provider: "", Kind: whodis.ErrorUnavailable, Message: "context deadline exceeded"},
+		}
+		for _, opErr := range dnsDiagnoseErrors {
+			report := snapshotFixture(t, 300, []whodis.DNSRecord{{Name: "example.test", Type: "NS", Value: "ns1.example.test"}}).Batch.Reports[0]
+			report.Operation = whodis.OperationDiagnose
+			report.DNS.Messages = nil
+			report.Diagnosis = &whodis.DiagnosisReport{DNS: report.DNS}
+			report.DNS = nil
+			report.Errors = []whodis.OperationError{opErr}
+			if got := evaluateCustomRule(report, mxRule); got.Status != CheckUnknown {
+				t.Fatalf("DNS-affecting diagnose error %q caused %s (%s), want unknown", opErr.Message, got.Status, got.Message)
+			}
+		}
+	})
+}
+
+func TestEvaluateBuiltinsNormalizesDNSSECCaseInsensitively(t *testing.T) {
+	findDNSSEC := func(results []RuleResult) (RuleResult, bool) {
+		for _, item := range results {
+			if item.RuleID == "dns.dnssec" {
+				return item, true
+			}
+		}
+		return RuleResult{}, false
+	}
+
+	secureReport := snapshotFixture(t, 300, nil).Batch.Reports[0]
+	secureReport.DNS.Messages = []whodis.DNSMessage{{Name: "example.test", Type: "A", Rcode: "NOERROR", DNSSEC: " SECURE "}}
+	secureEval, err := Evaluate(whodis.BatchReport{SchemaVersion: whodis.ReportSchemaVersion, Reports: []whodis.Report{secureReport}}, nil, EvaluateOptions{Scrutiny: ScrutinyStrict})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, ok := findDNSSEC(secureEval.Results); !ok || res.Status != CheckPass {
+		t.Fatalf("uppercase SECURE builtin dns.dnssec = %#v (found=%t), want pass", res, ok)
+	}
+
+	bogusReport := snapshotFixture(t, 300, nil).Batch.Reports[0]
+	bogusReport.DNS.Messages = []whodis.DNSMessage{
+		{Name: "example.test", Type: "A", Rcode: "NOERROR", DNSSEC: "Secure"},
+		{Name: "example.test", Type: "MX", Rcode: "NOERROR", DNSSEC: "BOGUS"},
+	}
+	bogusEval, err := Evaluate(whodis.BatchReport{SchemaVersion: whodis.ReportSchemaVersion, Reports: []whodis.Report{bogusReport}}, nil, EvaluateOptions{Scrutiny: ScrutinyBasic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, ok := findDNSSEC(bogusEval.Results); !ok || res.Status != CheckFail || !strings.Contains(res.Message, "bogus") {
+		t.Fatalf("uppercase BOGUS builtin dns.dnssec = %#v (found=%t), want fail bogus", res, ok)
+	}
+}
+
+func TestMinimumTLSDaysReturnsUnknownWhenProbeHasZeroNotAfter(t *testing.T) {
+	rule := Rule{ID: "tls-days", Type: "minimum_tls_days", Severity: whodis.SeverityWarning, Config: json.RawMessage(`{"days":14}`)}
+
+	t.Run("single failed probe returns unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.Diagnosis = &whodis.DiagnosisReport{
+			TLS: []whodis.TLSProbe{{ServerName: "example.test", Error: "TLS probe blocked by network policy"}},
+		}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckUnknown {
+			t.Fatalf("got %s (%s), want unknown", got.Status, got.Message)
+		}
+	})
+
+	t.Run("healthy probe alongside blocked probe returns unknown", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.Diagnosis = &whodis.DiagnosisReport{
+			TLS: []whodis.TLSProbe{
+				{ServerName: "example.test", NotAfter: time.Now().Add(45 * 24 * time.Hour)},
+				{ServerName: "www.example.test", Error: "dial tcp: timeout"},
+			},
+		}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckUnknown {
+			t.Fatalf("got %s (%s), want unknown", got.Status, got.Message)
+		}
+	})
+
+	t.Run("expiring probe still fails alongside blocked probe", func(t *testing.T) {
+		report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+		report.Diagnosis = &whodis.DiagnosisReport{
+			TLS: []whodis.TLSProbe{
+				{ServerName: "www.example.test", Error: "dial tcp: timeout"},
+				{ServerName: "example.test", NotAfter: time.Now().Add(5 * 24 * time.Hour)},
+			},
+		}
+		if got := evaluateCustomRule(report, rule); got.Status != CheckFail {
+			t.Fatalf("got %s (%s), want fail", got.Status, got.Message)
+		}
+	})
+}
+
+func TestExpirationTimeMultiFormatAndEarliestConflictSelection(t *testing.T) {
+	formats := []struct {
+		raw  string
+		want time.Time
+	}{
+		{"2028-03-15T10:20:30.123456Z", time.Date(2028, 3, 15, 10, 20, 30, 123456000, time.UTC)},
+		{"2028-03-15T12:20:30+02:00", time.Date(2028, 3, 15, 10, 20, 30, 0, time.UTC)},
+		{"2028-03-15T10:20:30Z", time.Date(2028, 3, 15, 10, 20, 30, 0, time.UTC)},
+		{"2028-03-15 10:20:30 UTC", time.Date(2028, 3, 15, 10, 20, 30, 0, time.UTC)},
+		{"2028-03-15 10:20:30", time.Date(2028, 3, 15, 10, 20, 30, 0, time.UTC)},
+		{"2028-03-15", time.Date(2028, 3, 15, 0, 0, 0, 0, time.UTC)},
+		{"15-Mar-2028", time.Date(2028, 3, 15, 0, 0, 0, 0, time.UTC)},
+		{"15-MAR-2028", time.Date(2028, 3, 15, 0, 0, 0, 0, time.UTC)},
+		{"15-mar-2028", time.Date(2028, 3, 15, 0, 0, 0, 0, time.UTC)},
+		{"15-MARCH-2028", time.Date(2028, 3, 15, 0, 0, 0, 0, time.UTC)},
+		{"2028.03.15", time.Date(2028, 3, 15, 0, 0, 0, 0, time.UTC)},
+		{"2028/03/15", time.Date(2028, 3, 15, 0, 0, 0, 0, time.UTC)},
+	}
+	for _, tc := range formats {
+		got := expirationTime([]whodis.Event{{Action: "Registry Expiry Date", Date: tc.raw}})
+		if !got.Equal(tc.want) {
+			t.Errorf("expirationTime(%q) = %s, want %s", tc.raw, got, tc.want)
+		}
+	}
+
+	soon := time.Now().UTC().Add(5 * 24 * time.Hour).Truncate(time.Second)
+	later := time.Now().UTC().Add(180 * 24 * time.Hour).Truncate(time.Second)
+	report := snapshotFixture(t, 300, nil).Batch.Reports[0]
+	report.Registration.Object.Events = []whodis.Event{
+		{Action: "expiration", Date: later.Format("2006-01-02 15:04:05 UTC")},
+		{Action: "registry expiry date", Date: soon.Format(time.RFC3339)},
+	}
+	rule := Rule{ID: "min-reg", Type: "minimum_registration_days", Severity: whodis.SeverityError, Config: json.RawMessage(`{"days":30}`)}
+	custom := evaluateCustomRule(report, rule)
+	if custom.Status != CheckFail {
+		t.Fatalf("custom rule with conflicting earlier expiry = %s, want fail", custom.Status)
+	}
+	if custom.Evidence["expiration"] != soon.Format(time.RFC3339) {
+		t.Fatalf("custom expiration evidence = %#v, want earliest %s", custom.Evidence, soon.Format(time.RFC3339))
+	}
+	if !strings.Contains(custom.Evidence["conflicting_expirations"], later.Format(time.RFC3339)) {
+		t.Fatalf("missing conflicting_expirations evidence: %#v", custom.Evidence)
+	}
+
+	evaluated, err := Evaluate(whodis.BatchReport{SchemaVersion: whodis.ReportSchemaVersion, Reports: []whodis.Report{report}}, nil, EvaluateOptions{Scrutiny: ScrutinyStrict})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBuiltin := false
+	for _, item := range evaluated.Results {
+		if item.RuleID == "registration.expiration" {
+			foundBuiltin = true
+			if item.Status != CheckFail || item.Evidence["expiration"] != soon.Format(time.RFC3339) || item.Evidence["conflicting_expirations"] == "" {
+				t.Fatalf("builtin expiration result = %#v", item)
+			}
+		}
+	}
+	if !foundBuiltin {
+		t.Fatal("builtin registration.expiration result missing")
+	}
+
+	sameDate, conflicts := resolveExpiration([]whodis.Event{
+		{Action: "expiration", Date: "2028-03-15"},
+		{Action: "expiry", Date: "2028-03-15T00:00:00Z"},
+		{Action: "expiration", Date: "2028-03-15T00:00:00.000Z"},
+	})
+	if sameDate.IsZero() || len(conflicts) != 0 {
+		t.Fatalf("identical dates in different formats produced conflicts: %s, %#v", sameDate, conflicts)
+	}
+	if ev := expirationEvidence(sameDate, conflicts); ev["expiration"] != "2028-03-15T00:00:00Z" || ev["conflicting_expirations"] != "" {
+		t.Fatalf("whole-second evidence = %#v", ev)
+	}
+
+	subSecondEarliest, subSecondConflicts := resolveExpiration([]whodis.Event{
+		{Action: "expiration", Date: "2028-03-15T10:20:30.750Z"},
+		{Action: "expiry", Date: "2028-03-15T10:20:30.125Z"},
+		{Action: "expiration", Date: "2028-03-15T12:20:30.125+02:00"},
+	})
+	wantSubSecond := time.Date(2028, 3, 15, 10, 20, 30, 125000000, time.UTC)
+	if !subSecondEarliest.Equal(wantSubSecond) {
+		t.Fatalf("sub-second earliest = %s, want %s", subSecondEarliest, wantSubSecond)
+	}
+	if len(subSecondConflicts) != 2 || subSecondConflicts[0] != "2028-03-15T10:20:30.125Z" || subSecondConflicts[1] != "2028-03-15T10:20:30.75Z" {
+		t.Fatalf("sub-second conflicts = %#v", subSecondConflicts)
+	}
+	subSecondEvidence := expirationEvidence(subSecondEarliest, subSecondConflicts)
+	if subSecondEvidence["expiration"] != "2028-03-15T10:20:30.125Z" || subSecondEvidence["conflicting_expirations"] != "2028-03-15T10:20:30.125Z, 2028-03-15T10:20:30.75Z" {
+		t.Fatalf("sub-second evidence = %#v", subSecondEvidence)
+	}
+}
+
+func TestDiffRetainsFindingIDAndIgnoresDNSMessageID(t *testing.T) {
+	before := snapshotFixture(t, 300, nil)
+	after := snapshotFixture(t, 300, nil)
+	before.Batch.Reports[0].DNS.Messages[0].ID = 111
+	after.Batch.Reports[0].DNS.Messages[0].ID = 222
+	before.Batch.Reports[0].Findings = []whodis.Finding{{ID: "dns.dnssec", Severity: whodis.SeverityWarning, Summary: "check"}}
+	after.Batch.Reports[0].Findings = []whodis.Finding{{ID: "dns.dnssec", Severity: whodis.SeverityWarning, Summary: "check"}}
+
+	noDiff, err := Diff(before, after, DiffOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(noDiff.Changes) != 0 {
+		t.Fatalf("DNS message ID change produced diff: %#v", noDiff.Changes)
+	}
+
+	after.Batch.Reports[0].Findings[0].ID = "tls.expiration"
+	withFindingIDDiff, err := Diff(before, after, DiffOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withFindingIDDiff.Changes) != 1 || withFindingIDDiff.Changes[0].Path != "/reports/example.test/inspect/findings" {
+		t.Fatalf("Finding.ID change diff = %#v", withFindingIDDiff.Changes)
+	}
+	if !strings.Contains(withFindingIDDiff.Changes[0].Before[0], `"id":"dns.dnssec"`) || !strings.Contains(withFindingIDDiff.Changes[0].After[0], `"id":"tls.expiration"`) {
+		t.Fatalf("Finding.ID missing in diff payload: %#v", withFindingIDDiff.Changes[0])
+	}
+}
+
+func TestDiffDisambiguatesDuplicateCanonicalOperationEntries(t *testing.T) {
+	makeDual := func(secondValue string, secondErr bool) Snapshot {
+		reqA := whodis.Request{Operation: whodis.OperationDNSQuery, Target: "example.test", DNS: whodis.DNSOptions{Types: []string{"A"}}}
+		reqMX := whodis.Request{Operation: whodis.OperationDNSQuery, Target: "example.test", DNS: whodis.DNSOptions{Types: []string{"MX"}}}
+		subject := whodis.Subject{Original: "example.test", Canonical: "example.test", Kind: whodis.SubjectDNSName}
+		repA := whodis.Report{
+			SchemaVersion: whodis.ReportSchemaVersion, Operation: whodis.OperationDNSQuery, Subject: subject, ObservedAt: time.Now().UTC(),
+			DNS: &whodis.DNSOperationResult{Mode: "query", Messages: []whodis.DNSMessage{{Name: "example.test", Type: "A", Rcode: "NOERROR", Answer: []whodis.DNSRecord{{Name: "example.test", Type: "A", Value: "192.0.2.1"}}}}},
+		}
+		repMX := whodis.Report{
+			SchemaVersion: whodis.ReportSchemaVersion, Operation: whodis.OperationDNSQuery, Subject: subject, ObservedAt: time.Now().UTC(),
+			DNS: &whodis.DNSOperationResult{Mode: "query", Messages: []whodis.DNSMessage{{Name: "example.test", Type: "MX", Rcode: "NOERROR", Answer: []whodis.DNSRecord{{Name: "example.test", Type: "MX", Value: secondValue}}}}},
+		}
+		if secondErr {
+			repMX.DNS = nil
+			repMX.Errors = []whodis.OperationError{{Operation: whodis.OperationDNSQuery, Provider: "dns", Kind: whodis.ErrorUnavailable, Message: "timeout"}}
+		}
+		snap, err := NewSnapshot([]whodis.Request{reqA, reqMX}, whodis.BatchReport{SchemaVersion: whodis.ReportSchemaVersion, Reports: []whodis.Report{repA, repMX}}, GeneratorInfo{Name: "whodis", Version: "test"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+
+	before := makeDual("10 mail1.example.test", false)
+	after := makeDual("10 mail2.example.test", false)
+	diff, err := Diff(before, after, DiffOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diff.Changes) != 1 || diff.Changes[0].Path != "/reports/example.test/dns.query#2/dns/messages" {
+		t.Fatalf("duplicate entry diff = %#v", diff.Changes)
+	}
+
+	afterFirstChangedSecondErrored := makeDual("10 mail1.example.test", true)
+	afterFirstChangedSecondErrored.Batch.Reports[0].DNS.Messages[0].Answer[0].Value = "192.0.2.2"
+	diffIsolated, err := Diff(before, afterFirstChangedSecondErrored, DiffOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffIsolated.Changes) != 1 || diffIsolated.Changes[0].Path != "/reports/example.test/dns.query/dns/messages" {
+		t.Fatalf("error on #2 leaked into first entry: %#v", diffIsolated.Changes)
+	}
+}
+
+func TestSnapshotPreservesEffectiveDNSOptionsStrictlyMatchingEngine(t *testing.T) {
+	subject := whodis.Subject{Original: "example.test", Canonical: "example.test", Kind: whodis.SubjectRegistrableDomain, RegistrationDomain: "example.test"}
+	makeBatch := func(op whodis.Operation) whodis.BatchReport {
+		return whodis.BatchReport{SchemaVersion: whodis.ReportSchemaVersion, Reports: []whodis.Report{{
+			SchemaVersion: whodis.ReportSchemaVersion, Operation: op, Subject: subject, ObservedAt: time.Now().UTC(),
+		}}}
+	}
+
+	t.Run("diagnose preserves Diagnose.DNS when Request.DNS is empty", func(t *testing.T) {
+		req := whodis.Request{
+			Operation: whodis.OperationDiagnose,
+			Target:    "example.test",
+			Diagnose:  whodis.DiagnoseOptions{DNS: whodis.DNSOptions{Resolvers: []string{"https://dns.example.test/dns-query"}, EDNS: whodis.EDNSOptions{DNSSEC: true}}},
+		}
+		snap, err := NewSnapshot([]whodis.Request{req}, makeBatch(whodis.OperationDiagnose), GeneratorInfo{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.Requests[0].DNS.Resolvers) != 1 || snap.Requests[0].DNS.Resolvers[0] != "https://dns.example.test/dns-query" || !snap.Requests[0].DNS.EDNS.DNSSEC {
+			t.Fatalf("snapshot Diagnose.DNS not preserved: %#v", snap.Requests[0].DNS)
+		}
+		replayed, err := snap.RequestsForReplayWithOptions(ReplayOptions{AllowCustomEndpoints: true})
+		if err != nil || len(replayed[0].Diagnose.DNS.Resolvers) != 1 || replayed[0].Diagnose.DNS.Resolvers[0] != "https://dns.example.test/dns-query" {
+			t.Fatalf("replayed Diagnose.DNS = %#v, %v", replayed, err)
+		}
+	})
+
+	t.Run("v5 diagnose with empty Diagnose.DNS does not inherit top-level Request.DNS", func(t *testing.T) {
+		req := whodis.Request{
+			Operation: whodis.OperationDiagnose,
+			Target:    "example.test",
+			DNS:       whodis.DNSOptions{Resolvers: []string{"https://should-not-inherit.test/dns-query"}, Types: []string{"TXT"}},
+		}
+		legacy := makeBatch(whodis.OperationDiagnose)
+		legacy.SchemaVersion, legacy.Reports[0].SchemaVersion = 5, 5
+		snap, err := NewSnapshot([]whodis.Request{req}, legacy, GeneratorInfo{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.Requests[0].DNS.Resolvers) != 0 || len(snap.Requests[0].DNS.Types) != 0 {
+			t.Fatalf("empty Diagnose.DNS inherited top-level Request.DNS: %#v", snap.Requests[0].DNS)
+		}
+		replayed, err := snap.RequestsForReplay()
+		if err != nil {
+			t.Fatalf("replay failed unexpectedly: %v", err)
+		}
+		if len(replayed[0].Diagnose.DNS.Resolvers) != 0 || len(replayed[0].DNS.Resolvers) != 0 {
+			t.Fatalf("replayed Diagnose inherited top-level Request.DNS: %#v", replayed[0])
+		}
+	})
+
+	t.Run("investigate preserves Investigation.DNS when Request.DNS is empty", func(t *testing.T) {
+		req := whodis.Request{
+			Operation:     whodis.OperationInvestigate,
+			Target:        "example.test",
+			Investigation: whodis.InvestigationOptions{DNS: whodis.DNSOptions{Resolvers: []string{"https://inv.example.test/dns-query"}}},
+		}
+		snap, err := NewSnapshot([]whodis.Request{req}, makeBatch(whodis.OperationInvestigate), GeneratorInfo{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.Requests[0].DNS.Resolvers) != 1 || snap.Requests[0].DNS.Resolvers[0] != "https://inv.example.test/dns-query" {
+			t.Fatalf("snapshot Investigation.DNS not preserved: %#v", snap.Requests[0].DNS)
+		}
+		replayed, err := snap.RequestsForReplayWithOptions(ReplayOptions{AllowCustomEndpoints: true})
+		if err != nil || len(replayed[0].Investigation.DNS.Resolvers) != 1 || replayed[0].Investigation.DNS.Resolvers[0] != "https://inv.example.test/dns-query" {
+			t.Fatalf("replayed Investigation.DNS = %#v, %v", replayed, err)
+		}
+	})
+
+	t.Run("v5 investigate with empty Investigation.DNS does not inherit Request.DNS or Diagnose.DNS", func(t *testing.T) {
+		req := whodis.Request{
+			Operation: whodis.OperationInvestigate,
+			Target:    "example.test",
+			DNS:       whodis.DNSOptions{Resolvers: []string{"https://top.example.test/dns-query"}},
+			Diagnose:  whodis.DiagnoseOptions{DNS: whodis.DNSOptions{Resolvers: []string{"https://diag.example.test/dns-query"}}},
+		}
+		legacy := makeBatch(whodis.OperationInvestigate)
+		legacy.SchemaVersion, legacy.Reports[0].SchemaVersion = 5, 5
+		snap, err := NewSnapshot([]whodis.Request{req}, legacy, GeneratorInfo{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.Requests[0].DNS.Resolvers) != 0 {
+			t.Fatalf("empty Investigation.DNS inherited DNS options: %#v", snap.Requests[0].DNS)
+		}
+		replayed, err := snap.RequestsForReplay()
+		if err != nil {
+			t.Fatalf("replay failed unexpectedly: %v", err)
+		}
+		if len(replayed[0].Investigation.DNS.Resolvers) != 0 || len(replayed[0].Diagnose.DNS.Resolvers) != 0 || len(replayed[0].DNS.Resolvers) != 0 {
+			t.Fatalf("replayed Investigate inherited DNS options: %#v", replayed[0])
+		}
+	})
+}
+
+func TestSnapshotRejectsGlobalpingInNewSnapshotPutReadAndReplay(t *testing.T) {
+	subject := whodis.Subject{Original: "example.test", Canonical: "example.test", Kind: whodis.SubjectRegistrableDomain, RegistrationDomain: "example.test"}
+	makeBatch := func(op whodis.Operation) whodis.BatchReport {
+		return whodis.BatchReport{SchemaVersion: whodis.ReportSchemaVersion, Reports: []whodis.Report{{
+			SchemaVersion: whodis.ReportSchemaVersion, Operation: op, Subject: subject, ObservedAt: time.Now().UTC(),
+		}}}
+	}
+
+	for name, req := range map[string]whodis.Request{
+		"dns.query": {
+			Operation: whodis.OperationDNSQuery, Target: "example.test",
+			DNS: whodis.DNSOptions{Globalping: true},
+		},
+		"diagnose": {
+			Operation: whodis.OperationDiagnose, Target: "example.test",
+			Diagnose: whodis.DiagnoseOptions{DNS: whodis.DNSOptions{Globalping: true}},
+		},
+		"investigate": {
+			Operation: whodis.OperationInvestigate, Target: "example.test",
+			Investigation: whodis.InvestigationOptions{DNS: whodis.DNSOptions{Globalping: true}},
+		},
+	} {
+		t.Run("NewSnapshot/"+name, func(t *testing.T) {
+			if _, err := NewSnapshot([]whodis.Request{req}, makeBatch(req.Operation), GeneratorInfo{}, ""); err == nil {
+				t.Fatalf("NewSnapshot accepted Globalping request for %s", name)
+			}
+		})
+	}
+
+	mutated := snapshotFixture(t, 300, nil)
+	mutated.Requests[0].DNS.Globalping = true
+
+	if _, err := mutated.RequestsForReplay(); err == nil || !strings.Contains(err.Error(), "unsafe replay") {
+		t.Fatalf("RequestsForReplay error = %v", err)
+	}
+
+	store := FileStore{Directory: t.TempDir()}
+	if _, err := store.Put(mutated); err == nil || !strings.Contains(err.Error(), "unsafe replay") {
+		t.Fatalf("FileStore.Put error = %v", err)
+	}
+
+	payload, err := json.Marshal(mutated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(t.TempDir(), "globalping.whodis.json")
+	if err := os.WriteFile(filePath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSnapshotFile(filePath); err == nil || !strings.Contains(err.Error(), "unsafe replay") {
+		t.Fatalf("ReadSnapshotFile error = %v", err)
+	}
+}
+
+func TestExamplePolicyLoadsAndDoesNotSuppressAllDNSDiffs(t *testing.T) {
+	policy, err := LoadPolicy(filepath.Join("..", "..", "examples", "whodis-policy.yaml"))
+	if err != nil {
+		t.Fatalf("LoadPolicy(examples/whodis-policy.yaml): %v", err)
+	}
+	allowed := allowedDiffPaths(&policy)
+	if pathAllowed("/reports/example.com/inspect/dns/inventory/records", allowed) {
+		t.Fatalf("example policy suppresses DNS record diffs: %#v", allowed)
+	}
+}
+
+func numberedSnapshotFixture(t *testing.T, index int, label string) Snapshot {
+	t.Helper()
+	snapshot := snapshotFixture(t, 300, nil)
+	snapshot.ID = fmt.Sprintf("snap_20260101T0000%02dZ_%08x", index%60, index+1)
+	snapshot.Label = label
+	snapshot.CreatedAt = time.Date(2026, 1, 1, 0, 0, index, 0, time.UTC)
+	return snapshot
+}
+
+func TestFileStoreIndexWarmHitAndSelfHealing(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	snapA := numberedSnapshotFixture(t, 1, "first")
+	snapB := numberedSnapshotFixture(t, 2, "second")
+	if _, err := store.Put(snapA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(snapB); err != nil {
+		t.Fatal(err)
+	}
+
+	indexPath := filepath.Join(store.Directory, indexFilename)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(indexPath)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("index file stat = (%v, %v), want mode 0600", info, err)
+		}
+	}
+
+	// Warm hit after Put: List should reuse cached metadata without re-parsing snapshots.
+	parses := 0
+	items, err := store.list(func(string) { parses++ })
+	if err != nil || len(items) != 2 || parses != 0 {
+		t.Fatalf("warm list = (len=%d, parses=%d, err=%v), want (2, 0, nil)", len(items), parses, err)
+	}
+	if items[0].ID != snapB.ID || items[1].ID != snapA.ID {
+		t.Fatalf("list ordering = (%s, %s), want (%s, %s)", items[0].ID, items[1].ID, snapB.ID, snapA.ID)
+	}
+
+	// Missing .index.json self-heals on next List.
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+	parses = 0
+	items, err = store.list(func(string) { parses++ })
+	if err != nil || len(items) != 2 || parses != 2 {
+		t.Fatalf("missing index rebuild = (len=%d, parses=%d, err=%v), want (2, 2, nil)", len(items), parses, err)
+	}
+	parses = 0
+	if items, err = store.list(func(string) { parses++ }); err != nil || len(items) != 2 || parses != 0 {
+		t.Fatalf("post-rebuild warm list = (len=%d, parses=%d, err=%v), want (2, 0, nil)", len(items), parses, err)
+	}
+
+	// Corrupt .index.json and unsupported version both self-heal silently.
+	for _, corrupt := range []string{"{not-json", `{"version":999,"entries":{}}`} {
+		if err := os.WriteFile(indexPath, []byte(corrupt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		parses = 0
+		items, err = store.list(func(string) { parses++ })
+		if err != nil || len(items) != 2 || parses != 2 {
+			t.Fatalf("corrupt index (%q) rebuild = (len=%d, parses=%d, err=%v), want (2, 2, nil)", corrupt, len(items), parses, err)
+		}
+		parses = 0
+		if items, err = store.list(func(string) { parses++ }); err != nil || len(items) != 2 || parses != 0 {
+			t.Fatalf("post-corrupt warm list = (len=%d, parses=%d, err=%v), want (2, 0, nil)", len(items), parses, err)
+		}
+	}
+}
+
+func TestFileStoreIndexInvalidatesOnModifiedMTimeAndSize(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	snap := numberedSnapshotFixture(t, 1, "original")
+	path, err := store.Put(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parses := 0
+	if items, err := store.list(func(string) { parses++ }); err != nil || len(items) != 1 || parses != 0 {
+		t.Fatalf("initial warm list = (len=%d, parses=%d, err=%v)", len(items), parses, err)
+	}
+
+	// Modifying mtime invalidates the cached entry.
+	infoBefore, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shifted := infoBefore.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(path, shifted, shifted); err != nil {
+		t.Fatal(err)
+	}
+	parses = 0
+	if items, err := store.list(func(string) { parses++ }); err != nil || len(items) != 1 || parses != 1 {
+		t.Fatalf("mtime-invalidated list = (len=%d, parses=%d, err=%v), want (1, 1, nil)", len(items), parses, err)
+	}
+	parses = 0
+	if items, err := store.list(func(string) { parses++ }); err != nil || len(items) != 1 || parses != 0 {
+		t.Fatalf("post-mtime warm list = (len=%d, parses=%d, err=%v), want (1, 0, nil)", len(items), parses, err)
+	}
+
+	// Modifying size (even with restored mtime) invalidates the cached entry.
+	infoAfterMTime, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Label = "updated-longer-label"
+	payload, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload = append(payload, '\n')
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, infoAfterMTime.ModTime(), infoAfterMTime.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	parses = 0
+	items, err := store.list(func(string) { parses++ })
+	if err != nil || len(items) != 1 || parses != 1 || items[0].Label != "updated-longer-label" {
+		t.Fatalf("size-invalidated list = (%#v, parses=%d, err=%v), want 1 re-parsed updated label", items, parses, err)
+	}
+	parses = 0
+	if items, err := store.list(func(string) { parses++ }); err != nil || len(items) != 1 || parses != 0 {
+		t.Fatalf("post-size warm list = (len=%d, parses=%d, err=%v), want (1, 0, nil)", len(items), parses, err)
+	}
+}
+
+func TestFileStoreIndexReconcilesExternalAddAndDelete(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	snapA := numberedSnapshotFixture(t, 1, "alpha")
+	pathA, err := store.Put(snapA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Externally add a snapshot file directly on disk.
+	snapB := numberedSnapshotFixture(t, 2, "beta")
+	payloadB, err := json.MarshalIndent(snapB, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadB = append(payloadB, '\n')
+	if err := os.WriteFile(filepath.Join(store.Directory, snapB.ID+".whodis.json"), payloadB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only snapB should be parsed; snapA remains a warm hit.
+	var parsedIDs []string
+	items, err := store.list(func(id string) { parsedIDs = append(parsedIDs, id) })
+	if err != nil || len(items) != 2 || len(parsedIDs) != 1 || parsedIDs[0] != snapB.ID {
+		t.Fatalf("external add reconcile = (len=%d, parsed=%v, err=%v), want only %s parsed", len(items), parsedIDs, err, snapB.ID)
+	}
+
+	// Externally delete snapA and verify List prunes it from .index.json without re-parsing snapB.
+	if err := os.Remove(pathA); err != nil {
+		t.Fatal(err)
+	}
+	parsedIDs = nil
+	items, err = store.list(func(id string) { parsedIDs = append(parsedIDs, id) })
+	if err != nil || len(items) != 1 || items[0].ID != snapB.ID || len(parsedIDs) != 0 {
+		t.Fatalf("external delete reconcile = (%#v, parsed=%v, err=%v)", items, parsedIDs, err)
+	}
+	index, ok := store.loadIndex()
+	if !ok || len(index.Entries) != 1 {
+		t.Fatalf("pruned index = (%#v, ok=%v), want 1 entry", index, ok)
+	}
+	if _, exists := index.Entries[filepath.Base(pathA)]; exists {
+		t.Fatalf("deleted snapshot %s remained in index", filepath.Base(pathA))
+	}
+
+	// Store.Remove also updates .index.json best-effort.
+	if err := store.Remove(snapB.ID); err != nil {
+		t.Fatal(err)
+	}
+	index, ok = store.loadIndex()
+	if !ok || len(index.Entries) != 0 {
+		t.Fatalf("index after Remove = (%#v, ok=%v), want 0 entries", index, ok)
+	}
+}
+
+func TestFileStoreListReadOnlyDirectoryTolerance(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	snap := numberedSnapshotFixture(t, 1, "readonly")
+	if _, err := store.Put(snap); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(store.Directory, indexFilename)
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make .index.json unwriteable even as root by placing a directory at its path.
+	if err := os.Mkdir(indexPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	items, err := store.List()
+	if err != nil || len(items) != 1 || items[0].ID != snap.ID {
+		t.Fatalf("List with unwriteable index path = (%#v, %v), want 1 item and nil error", items, err)
+	}
+	if matches, globErr := filepath.Glob(filepath.Join(store.Directory, ".index-*.tmp")); globErr != nil || len(matches) != 0 {
+		t.Fatalf("leftover index temp files = %#v, %v", matches, globErr)
+	}
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also verify read-only directory mode tolerance on Unix when non-root.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(store.Directory, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(store.Directory, 0o700) })
+		items, err := store.List()
+		if err != nil || len(items) != 1 || items[0].ID != snap.ID {
+			t.Fatalf("List on 0500 directory = (%#v, %v), want 1 item and nil error", items, err)
+		}
+	}
+}
+
+func TestPublishSnapshotFileExclusiveFallback(t *testing.T) {
+	unsupportedErrors := []struct {
+		name string
+		err  error
+	}{
+		{name: "ENOSYS", err: &os.LinkError{Op: "link", Old: "a", New: "b", Err: syscall.ENOSYS}},
+		{name: "EPERM", err: &os.LinkError{Op: "link", Old: "a", New: "b", Err: syscall.EPERM}},
+		{name: "EXDEV", err: &os.LinkError{Op: "link", Old: "a", New: "b", Err: syscall.EXDEV}},
+		{name: "EOPNOTSUPP", err: &os.LinkError{Op: "link", Old: "a", New: "b", Err: syscall.EOPNOTSUPP}},
+		{name: "ErrUnsupported", err: errors.ErrUnsupported},
+	}
+	for _, tc := range unsupportedErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dest := filepath.Join(dir, "snap.whodis.json")
+			payload := []byte(`{"id":"snap_20260101T000001Z_00000001"}` + "\n")
+			linkFn := func(string, string) error { return tc.err }
+
+			if err := publishSnapshotFile(filepath.Join(dir, "tmp"), dest, payload, linkFn); err != nil {
+				t.Fatalf("publishSnapshotFile fallback failed: %v", err)
+			}
+			got, err := os.ReadFile(dest)
+			if err != nil || string(got) != string(payload) {
+				t.Fatalf("fallback file = (%q, %v), want %q", got, err, payload)
+			}
+			if runtime.GOOS != "windows" {
+				info, err := os.Stat(dest)
+				if err != nil || info.Mode().Perm() != 0o600 {
+					t.Fatalf("fallback mode = (%v, %v), want 0600", info.Mode().Perm(), err)
+				}
+			}
+
+			// Second publish to existing path must fail with os.ErrExist and preserve original content.
+			err = publishSnapshotFile(filepath.Join(dir, "tmp"), dest, []byte("overwrite"), linkFn)
+			if !errors.Is(err, os.ErrExist) {
+				t.Fatalf("duplicate fallback error = %v, want os.ErrExist", err)
+			}
+			got, err = os.ReadFile(dest)
+			if err != nil || string(got) != string(payload) {
+				t.Fatalf("existing file was modified after ErrExist: %q, %v", got, err)
+			}
+		})
+	}
+
+	t.Run("non-unsupported link error does not fall back", func(t *testing.T) {
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "snap.whodis.json")
+		sentinel := errors.New("unexpected io error")
+		err := publishSnapshotFile(filepath.Join(dir, "tmp"), dest, []byte("data"), func(string, string) error {
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("publishSnapshotFile error = %v, want %v", err, sentinel)
+		}
+		if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("unexpected file created on non-unsupported error: %v", statErr)
+		}
+	})
+}
+
+func TestSnapshotSupportedReportVersions(t *testing.T) {
+	for _, version := range []int{4, 5, 6} {
+		snapshot := snapshotFixture(t, 300, nil)
+		snapshot.Batch.SchemaVersion = version
+		snapshot.Batch.Reports[0].SchemaVersion = version
+		if err := validateSnapshot(snapshot); err != nil {
+			t.Errorf("v%d: %v", version, err)
+		}
+	}
+}
+
+func TestV6SnapshotInheritsDNS(t *testing.T) {
+	for _, op := range []whodis.Operation{whodis.OperationDiagnose, whodis.OperationInvestigate} {
+		batch := snapshotFixture(t, 300, nil).Batch
+		batch.Reports[0].Operation = op
+		req := whodis.Request{Operation: op, Target: "example.test", DNS: whodis.DNSOptions{Resolvers: []string{"https://resolver.example.test/dns-query"}}}
+		snap, err := NewSnapshot([]whodis.Request{req}, batch, GeneratorInfo{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := snap.RequestsForReplay(); err == nil {
+			t.Fatal("custom DNS replay allowed without opt-in")
+		}
+		replay, err := snap.RequestsForReplayWithOptions(ReplayOptions{AllowCustomEndpoints: true})
+		if err != nil || len(replay) != 1 || strings.Join(replay[0].Diagnose.DNS.Resolvers, ",") != req.DNS.Resolvers[0] || strings.Join(replay[0].Investigation.DNS.Resolvers, ",") != req.DNS.Resolvers[0] {
+			t.Fatalf("%s: %#v %v", op, replay, err)
+		}
+	}
+}
+
+func TestV6InvestigateSnapshotDNSConsistency(t *testing.T) {
+	batch := snapshotFixture(t, 300, nil).Batch
+	batch.Reports[0].Operation = whodis.OperationInvestigate
+	req := whodis.Request{
+		Operation: whodis.OperationInvestigate, Target: "example.test",
+		DNS:           whodis.DNSOptions{Resolvers: []string{"system"}},
+		Investigation: whodis.InvestigationOptions{DNS: whodis.DNSOptions{Resolvers: []string{"https://resolver.example.test/dns-query?secret=x"}}},
+	}
+	snap, err := NewSnapshot([]whodis.Request{req}, batch, GeneratorInfo{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snap.RequestsForReplay(); err == nil {
+		t.Fatal("custom investigation endpoint replayed without opt-in")
+	}
+	replay, err := snap.RequestsForReplayWithOptions(ReplayOptions{AllowCustomEndpoints: true})
+	if err != nil || len(replay) != 1 {
+		t.Fatalf("replay: %#v, %v", replay, err)
+	}
+	for _, dns := range []whodis.DNSOptions{replay[0].Diagnose.DNS, replay[0].Investigation.DNS} {
+		if strings.Join(dns.Resolvers, ",") != "https://resolver.example.test/dns-query" {
+			t.Fatalf("replayed wrong DNS settings: %#v", dns)
+		}
+	}
+	req.Diagnose.DNS = req.Investigation.DNS
+	req.Diagnose.DNS.Strategy = whodis.ResolverFirst
+	if _, err := NewSnapshot([]whodis.Request{req}, batch, GeneratorInfo{}, ""); err != nil {
+		t.Fatalf("equivalent DNS scopes rejected: %v", err)
+	}
+	req.Investigation.DNS = req.DNS
+	if _, err := NewSnapshot([]whodis.Request{req}, batch, GeneratorInfo{}, ""); err == nil || !strings.Contains(err.Error(), "Diagnose.DNS") {
+		t.Fatalf("conflicting diagnosis endpoint silently discarded: %v", err)
+	}
+	req.Diagnose.DNS = whodis.DNSOptions{Globalping: true}
+	if _, err := NewSnapshot([]whodis.Request{req}, batch, GeneratorInfo{}, ""); err == nil || !strings.Contains(err.Error(), "globalping") {
+		t.Fatalf("globalping diagnosis: %v", err)
 	}
 }

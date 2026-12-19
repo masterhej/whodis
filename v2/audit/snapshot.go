@@ -21,8 +21,18 @@ func NewSnapshot(requests []whodis.Request, batch whodis.BatchReport, generator 
 	createdAt := time.Now().UTC()
 	replay := make([]ReplayRequest, len(requests))
 	for index, request := range requests {
-		if request.Operation == whodis.OperationDNSTransfer || request.Diagnose.Remote || request.Diagnose.Trace || len(request.Investigation.Enrichments) > 0 {
-			return Snapshot{}, fmt.Errorf("zone transfers, remote/path diagnoses, and third-party enrichments cannot be snapshotted")
+		if batch.SchemaVersion >= 6 {
+			request = request.WithDNSDefaults()
+		}
+		investigate := request.Operation == whodis.OperationInvestigate
+		globalping := effectiveDNSOptions(request).Globalping || (investigate && request.Diagnose.DNS.Globalping)
+		if request.Operation == whodis.OperationDNSTransfer || request.Diagnose.Remote || request.Diagnose.Trace || globalping || len(request.Investigation.Enrichments) > 0 {
+			return Snapshot{}, fmt.Errorf("zone transfers, remote/path diagnoses, globalping probes, and third-party enrichments cannot be snapshotted")
+		}
+		if batch.SchemaVersion >= 6 && investigate {
+			if err := validateInvestigationDNS(request); err != nil {
+				return Snapshot{}, fmt.Errorf("snapshot request %d: %w", index, err)
+			}
 		}
 		replay[index] = sanitizeRequest(request)
 	}
@@ -39,6 +49,36 @@ func NewSnapshot(requests []whodis.Request, batch whodis.BatchReport, generator 
 	}, nil
 }
 
+// ReplayRequest stores one DNS scope. Compare both stages before sanitizing
+// endpoints so replay cannot silently replace a diagnosis resolver.
+func validateInvestigationDNS(request whodis.Request) error {
+	stage := ReplayRequest{Operation: request.Operation, Target: request.Target, DNS: request.Investigation.DNS}
+	investigation, err := canonicalRequestScope(stage)
+	if err != nil {
+		return err
+	}
+	stage.DNS = request.Diagnose.DNS
+	diagnosis, err := canonicalRequestScope(stage)
+	if err != nil {
+		return err
+	}
+	if diagnosis != investigation {
+		return fmt.Errorf("cannot snapshot different Diagnose.DNS and Investigation.DNS settings")
+	}
+	return nil
+}
+
+func effectiveDNSOptions(request whodis.Request) whodis.DNSOptions {
+	switch request.Operation {
+	case whodis.OperationDiagnose:
+		return request.Diagnose.DNS
+	case whodis.OperationInvestigate:
+		return request.Investigation.DNS
+	default:
+		return request.DNS
+	}
+}
+
 func sanitizeRequest(request whodis.Request) ReplayRequest {
 	timeout := ""
 	if request.Timeout > 0 {
@@ -47,13 +87,15 @@ func sanitizeRequest(request whodis.Request) ReplayRequest {
 	return ReplayRequest{
 		Operation: request.Operation, Target: request.Target, Timeout: timeout,
 		Registration: RegistrationOptions{Protocol: request.Registration.Protocol, Fallback: request.Registration.Fallback, Server: sanitizeSnapshotEndpoint(request.Registration.Server), RefreshBootstrap: request.Registration.RefreshBootstrap},
-		DNS:          sanitizeDNSOptions(request.DNS), Diagnose: ReplayDiagnoseOptions{Trace: request.Diagnose.Trace, Remote: request.Diagnose.Remote, MaxAddresses: request.Diagnose.MaxAddresses},
+		DNS:          sanitizeDNSOptions(effectiveDNSOptions(request)), Diagnose: ReplayDiagnoseOptions{Trace: request.Diagnose.Trace, Remote: request.Diagnose.Remote, MaxAddresses: request.Diagnose.MaxAddresses},
 		Investigation: ReplayInvestigationOptions{RelatedLimit: request.Investigation.RelatedLimit, LinkProviders: append([]string(nil), request.Investigation.LinkProviders...), ExternalLinkTemplate: request.Investigation.ExternalLinkTemplate},
 	}
 }
 
 func sanitizeDNSOptions(dns whodis.DNSOptions) whodis.DNSOptions {
+	dns.Types = append([]string(nil), dns.Types...)
 	dns.Resolvers = append([]string(nil), dns.Resolvers...)
+	dns.GlobalpingLocations = append([]string(nil), dns.GlobalpingLocations...)
 	dns.Transfer.TSIGSecret = ""
 	dns.GlobalpingToken = ""
 	dns.GlobalpingHTTPClient = nil

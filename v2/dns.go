@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	mdns "github.com/miekg/dns"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -35,6 +37,11 @@ type dnsQuery struct {
 	name    string
 	typeID  uint16
 	guessed bool
+}
+
+type dnsQueryKey struct {
+	name   string
+	typeID uint16
 }
 
 type dnsRecordCandidate struct {
@@ -134,29 +141,44 @@ func (s dnsScanner) patternScan(ctx context.Context, zone string) *DNSResult {
 	}
 
 	initial := s.runQueries(ctx, zone, dnsPatternQueries(zone))
-	targets, wildcardSuppressed := collectDNSQueryResults(result, initial, zone, wildcards)
+	targets, wildcardSuppressed, queried := collectDNSQueryResults(result, initial, zone, wildcards)
 	if wildcardSuppressed {
 		result.Warnings = appendDNSWarning(result.Warnings, "wildcard DNS answers were detected; matching guessed records were omitted")
 	}
 
-	follow := make([]dnsQuery, 0, len(targets)*2)
-	for _, name := range limitedDNSNames(targets, maximumDynamicDNSNames) {
-		follow = append(follow,
-			dnsQuery{name: name, typeID: mdns.TypeA},
-			dnsQuery{name: name, typeID: mdns.TypeAAAA},
-		)
+	follow := append(dnsFollowUpQueries(targets, queried), mxTLSAQueries(zone, result.Records)...)
+	_, _, _ = collectDNSQueryResults(result, s.runQueries(ctx, zone, follow), zone, wildcards)
+	for _, response := range initial {
+		if response.query.typeID != mdns.TypeCAA || response.err != nil || slices.ContainsFunc(response.records, func(c dnsRecordCandidate) bool { return c.record.Type == "CAA" }) {
+			continue
+		}
+		inherited := inheritedCAA(zone, func(name string) ([]DNSRecord, bool) {
+			answers, err := s.query(ctx, name, mdns.TypeCAA)
+			return recordsFromRR(answers), err == nil
+		})
+		result.Records = append(result.Records, inherited...)
 	}
-	_, _ = collectDNSQueryResults(result, s.runQueries(ctx, zone, follow), zone, nil)
 	result.Records = uniqueDNSRecords(result.Records)
 	result.Nameservers = uniqueDNSNames(result.Nameservers)
 	return result
 }
 
-func dnsPatternQueries(zone string) []dnsQuery {
-	queries := make([]dnsQuery, 0, 72)
-	for _, typeID := range []uint16{mdns.TypeA, mdns.TypeAAAA, mdns.TypeMX, mdns.TypeTXT, mdns.TypeNS, mdns.TypeSOA, mdns.TypeCAA, mdns.TypeHTTPS, mdns.TypeSVCB} {
+func dnsApexQueries(zone string) []dnsQuery {
+	types := []uint16{mdns.TypeA, mdns.TypeAAAA, mdns.TypeMX, mdns.TypeTXT, mdns.TypeNS, mdns.TypeSOA, mdns.TypeCAA, mdns.TypeHTTPS, mdns.TypeSVCB}
+	queries := make([]dnsQuery, 0, len(types))
+	for _, typeID := range types {
 		queries = append(queries, dnsQuery{name: zone, typeID: typeID})
 	}
+	return queries
+}
+
+func dnsPatternQueries(zone string) []dnsQuery {
+	queries := make([]dnsQuery, 0, 72)
+	queries = append(queries, dnsApexQueries(zone)...)
+	for _, id := range []uint16{mdns.TypeDS, mdns.TypeDNSKEY, mdns.TypeCDS, mdns.TypeCDNSKEY} {
+		queries = append(queries, dnsQuery{name: zone, typeID: id})
+	}
+	queries = append(queries, dnsQuery{name: "_443._tcp." + zone, typeID: mdns.TypeTLSA, guessed: true})
 	for _, label := range []string{"www", "api", "cdn", "mail", "webmail", "smtp", "imap", "pop", "ftp", "autodiscover", "autoconfig", "cpanel", "whm", "cpcontacts", "cpcalendars"} {
 		name := label + "." + zone
 		queries = append(queries, dnsQuery{name: name, typeID: mdns.TypeA, guessed: true}, dnsQuery{name: name, typeID: mdns.TypeAAAA, guessed: true})
@@ -164,11 +186,11 @@ func dnsPatternQueries(zone string) []dnsQuery {
 	for _, label := range []string{"www", "api", "cdn"} {
 		queries = append(queries, dnsQuery{name: label + "." + zone, typeID: mdns.TypeHTTPS, guessed: true})
 	}
-	for _, label := range []string{"_dmarc", "_mta-sts", "_smtp._tls"} {
+	for _, label := range []string{"_dmarc", "_mta-sts", "_smtp._tls", "default._bimi"} {
 		queries = append(queries, dnsQuery{name: label + "." + zone, typeID: mdns.TypeTXT, guessed: true})
 	}
-	for _, label := range []string{"default._domainkey", "google._domainkey", "selector1._domainkey", "selector2._domainkey"} {
-		queries = append(queries, dnsQuery{name: label + "." + zone, typeID: mdns.TypeTXT, guessed: true})
+	for _, label := range []string{"default", "selector1", "selector2", "google", "s1", "s2", "k1", "dkim", "mail", "mandrill", "everlytickey1", "everlytickey2", "cm", "mxvault"} {
+		queries = append(queries, dnsQuery{name: label + "._domainkey." + zone, typeID: mdns.TypeTXT, guessed: true})
 	}
 	for _, label := range []string{"_autodiscover._tcp", "_submission._tcp", "_imaps._tcp", "_pop3s._tcp", "_sip._tcp", "_sips._tcp", "_sip._udp"} {
 		queries = append(queries, dnsQuery{name: label + "." + zone, typeID: mdns.TypeSRV, guessed: true})
@@ -176,13 +198,99 @@ func dnsPatternQueries(zone string) []dnsQuery {
 	return queries
 }
 
-func (s dnsScanner) wildcardRecords(ctx context.Context, zone string) (map[string]struct{}, string) {
-	label := randomDNSLabel()
-	queries := make([]dnsQuery, 0, 5)
-	for _, typeID := range []uint16{mdns.TypeA, mdns.TypeAAAA, mdns.TypeTXT, mdns.TypeSRV, mdns.TypeHTTPS} {
-		queries = append(queries, dnsQuery{name: label + "." + zone, typeID: typeID, guessed: true})
+func dnsInventoryQueries(zone, profile string) []dnsQuery {
+	if strings.EqualFold(strings.TrimSpace(profile), InventoryProfileMinimal) {
+		return dnsApexQueries(zone)
 	}
-	results := s.runQueries(ctx, zone, queries)
+	return dnsPatternQueries(zone)
+}
+
+func hasGuessedDNSQueries(queries []dnsQuery) bool {
+	for _, query := range queries {
+		if query.guessed {
+			return true
+		}
+	}
+	return false
+}
+
+func dnsWildcardQueries(zone string) []dnsQuery {
+	wildcardName := randomDNSLabel() + "." + zone
+	types := []uint16{mdns.TypeA, mdns.TypeAAAA, mdns.TypeTXT, mdns.TypeSRV, mdns.TypeHTTPS, mdns.TypeTLSA}
+	queries := make([]dnsQuery, 0, len(types))
+	for _, typeID := range types {
+		queries = append(queries, dnsQuery{name: wildcardName, typeID: typeID, guessed: true})
+	}
+	return append(queries, dnsQuery{name: randomDNSLabel() + "._domainkey." + zone, typeID: mdns.TypeTXT, guessed: true})
+}
+
+func mxTLSAQueries(zone string, records []DNSRecord) []dnsQuery {
+	var hosts []string
+	for _, r := range records {
+		if r.Type == "MX" && normalizeDNSName(r.Name) == normalizeDNSName(zone) {
+			hosts = append(hosts, dnsRecordValueTarget(r))
+		}
+	}
+	var queries []dnsQuery
+	for _, host := range limitedDNSNames(hosts, maximumDynamicDNSNames) {
+		name := "_25._tcp." + host
+		if _, ok := mdns.IsDomainName(name); ok {
+			queries = append(queries, dnsQuery{name: name, typeID: mdns.TypeTLSA, guessed: inDNSZone(host, zone)})
+		}
+	}
+	return queries
+}
+
+// Stop at the registrable boundary. A failed lookup cannot establish absence.
+func inheritedCAA(zone string, lookup func(string) ([]DNSRecord, bool)) []DNSRecord {
+	name := normalizeDNSName(zone)
+	apex, err := publicsuffix.EffectiveTLDPlusOne(name)
+	if err != nil {
+		return nil
+	}
+	for name != apex {
+		_, name, _ = strings.Cut(name, ".")
+		answers, ok := lookup(name)
+		if !ok {
+			return nil
+		}
+		chain := cnameChainOwners(answers, name)
+		var found []DNSRecord
+		for _, r := range answers {
+			if _, ok := chain[normalizeDNSName(r.Name)]; ok && r.Type == "CAA" {
+				found = append(found, r)
+			}
+		}
+		if len(found) > 0 {
+			return found
+		}
+	}
+	return nil
+}
+
+func dnsFollowUpQueries(targets []string, queried map[dnsQueryKey]struct{}) []dnsQuery {
+	names := limitedDNSNames(targets, maximumDynamicDNSNames)
+	follow := make([]dnsQuery, 0, len(names)*2)
+	seen := make(map[dnsQueryKey]struct{}, len(names)*2)
+	for _, name := range names {
+		normalized := normalizeDNSName(name)
+		for _, typeID := range []uint16{mdns.TypeA, mdns.TypeAAAA} {
+			key := dnsQueryKey{name: normalized, typeID: typeID}
+			if _, exists := queried[key]; exists {
+				continue
+			}
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			follow = append(follow, dnsQuery{name: name, typeID: typeID})
+		}
+	}
+	return follow
+}
+
+func (s dnsScanner) wildcardRecords(ctx context.Context, zone string) (map[string]struct{}, string) {
+	results := s.runQueries(ctx, zone, dnsWildcardQueries(zone))
 	values := make(map[string]struct{})
 	for _, result := range results {
 		for _, candidate := range result.records {
@@ -224,7 +332,11 @@ func (s dnsScanner) runQueries(ctx context.Context, zone string, queries []dnsQu
 			answers, err := s.query(ctx, query.name, query.typeID)
 			result := dnsQueryResult{query: query, err: err}
 			for _, answer := range answers {
-				if candidate, ok := dnsCandidateFromRR(answer, zone); ok {
+				scope := zone
+				if query.typeID == mdns.TypeTLSA {
+					scope = query.name
+				}
+				if candidate, ok := dnsCandidateFromRR(answer, scope); ok {
 					result.records = append(result.records, candidate)
 				}
 			}
@@ -293,8 +405,9 @@ func dnsExchangeTimeout(ctx context.Context) time.Duration {
 	return timeout
 }
 
-func collectDNSQueryResults(result *DNSResult, queryResults []dnsQueryResult, zone string, wildcard map[string]struct{}) ([]string, bool) {
+func collectDNSQueryResults(result *DNSResult, queryResults []dnsQueryResult, zone string, wildcard map[string]struct{}) ([]string, bool, map[dnsQueryKey]struct{}) {
 	targets := make([]string, 0)
+	queried := make(map[dnsQueryKey]struct{}, len(queryResults))
 	wildcardSuppressed := false
 	for _, queryResult := range queryResults {
 		if queryResult.err != nil {
@@ -303,10 +416,12 @@ func collectDNSQueryResults(result *DNSResult, queryResults []dnsQueryResult, zo
 			}
 			continue
 		}
+		querySuppressed := false
 		for _, candidate := range queryResult.records {
 			if queryResult.query.guessed && wildcard != nil {
 				if _, matched := wildcard[dnsRecordSignature(candidate.record)]; matched {
 					wildcardSuppressed = true
+					querySuppressed = true
 					continue
 				}
 			}
@@ -318,8 +433,11 @@ func collectDNSQueryResults(result *DNSResult, queryResults []dnsQueryResult, zo
 				targets = append(targets, candidate.target)
 			}
 		}
+		if !querySuppressed {
+			queried[dnsQueryKey{name: normalizeDNSName(queryResult.query.name), typeID: queryResult.query.typeID}] = struct{}{}
+		}
 	}
-	return uniqueDNSNames(targets), wildcardSuppressed
+	return uniqueDNSNames(targets), wildcardSuppressed, queried
 }
 
 func dnsCandidateFromRR(answer mdns.RR, zone string) (dnsRecordCandidate, bool) {
@@ -371,6 +489,83 @@ func dnsRData(record mdns.RR) string {
 		return data
 	}
 	return full
+}
+
+// decodeTXTRData reverses the presentation format produced by dnsRData for
+// TXT records. DNS TXT RDATA is a sequence of independently quoted character
+// strings; RFC 7208 section 3.3 requires those strings to be concatenated
+// without inserting whitespace.
+func decodeTXTRData(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed[0] != '"' {
+		return trimmed
+	}
+	var decoded strings.Builder
+	for index := 0; index < len(trimmed); {
+		for index < len(trimmed) && (trimmed[index] == ' ' || trimmed[index] == '\t' || trimmed[index] == '\r' || trimmed[index] == '\n') {
+			index++
+		}
+		if index >= len(trimmed) {
+			break
+		}
+		if trimmed[index] != '"' {
+			return trimmed
+		}
+		end := index + 1
+		for end < len(trimmed) {
+			if trimmed[end] == '\\' {
+				end += 2
+				continue
+			}
+			if trimmed[end] == '"' {
+				break
+			}
+			end++
+		}
+		if end >= len(trimmed) {
+			return trimmed
+		}
+		segment, err := strconv.Unquote(trimmed[index : end+1])
+		if err != nil {
+			return trimmed
+		}
+		decoded.WriteString(segment)
+		index = end + 1
+	}
+	return decoded.String()
+}
+
+// cnameChainOwners returns the query name plus every owner reachable by
+// following CNAME records in one answer set. It intentionally tolerates the
+// contradictory multi-CNAME answers sometimes returned by different resolvers
+// while still bounding the result to chains that start at the queried name.
+func cnameChainOwners(records []DNSRecord, start string) map[string]struct{} {
+	targets := make(map[string][]string)
+	for _, record := range records {
+		if strings.ToUpper(record.Type) != "CNAME" {
+			continue
+		}
+		owner := normalizeDNSName(record.Name)
+		target := normalizeDNSName(record.Value)
+		if owner != "" && target != "" {
+			targets[owner] = append(targets[owner], target)
+		}
+	}
+	start = normalizeDNSName(start)
+	reachable := map[string]struct{}{start: {}}
+	queue := []string{start}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, target := range targets[current] {
+			if _, seen := reachable[target]; seen {
+				continue
+			}
+			reachable[target] = struct{}{}
+			queue = append(queue, target)
+		}
+	}
+	return reachable
 }
 
 func dnsRecordTarget(record mdns.RR) string {
@@ -541,7 +736,11 @@ func uniqueDNSRecords(records []DNSRecord) []DNSRecord {
 	}
 	sort.Slice(result, func(left, right int) bool {
 		if result[left].Type != result[right].Type {
-			return dnsTypeOrder(result[left].Type) < dnsTypeOrder(result[right].Type)
+			a, b := dnsTypeOrder(result[left].Type), dnsTypeOrder(result[right].Type)
+			if a == b {
+				return result[left].Type < result[right].Type
+			}
+			return a < b
 		}
 		if result[left].Name != result[right].Name {
 			return result[left].Name < result[right].Name
@@ -562,9 +761,14 @@ func dnsRecordSignature(record DNSRecord) string {
 	return record.Type + "\x00" + record.Value
 }
 
+var dnsRecordTypeOrder = map[string]int{
+	"SOA": 1, "NS": 2, "A": 3, "AAAA": 4, "CNAME": 5, "MX": 6,
+	"TXT": 7, "CAA": 8, "HTTPS": 9, "SVCB": 10, "SRV": 11,
+	"DS": 12, "DNSKEY": 13, "CDS": 14, "CDNSKEY": 15, "TLSA": 16,
+}
+
 func dnsTypeOrder(recordType string) int {
-	order := map[string]int{"SOA": 1, "NS": 2, "A": 3, "AAAA": 4, "CNAME": 5, "MX": 6, "TXT": 7, "CAA": 8, "HTTPS": 9, "SVCB": 10, "SRV": 11}
-	if position, ok := order[recordType]; ok {
+	if position, ok := dnsRecordTypeOrder[recordType]; ok {
 		return position
 	}
 	return 100

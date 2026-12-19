@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,20 @@ const (
 	ResolverFastest   ResolverStrategy = "fastest"
 	ResolverRandom    ResolverStrategy = "random"
 	ResolverConsensus ResolverStrategy = "consensus"
+)
+
+const (
+	InventoryProfileStandard = "standard"
+	InventoryProfileMinimal  = "minimal"
+)
+
+const (
+	dnsConnPoolMaxIdlePerKey = 4
+	dnsConnPoolMaxIdleTotal  = 32
+	dnsConnPoolIdleTimeout   = 30 * time.Second
+
+	dnsLookupCacheMaxTTL     = 60 * time.Second
+	dnsLookupCacheMaxEntries = 512
 )
 
 // EDNSOptions configures the OPT pseudo-record used for DNS queries.
@@ -68,6 +83,8 @@ type DNSOptions struct {
 	Recursive            *bool            `json:"recursive,omitempty" yaml:"recursive,omitempty"`
 	CheckingDisabled     bool             `json:"checking_disabled,omitempty" yaml:"checking_disabled,omitempty"`
 	AuthoritativeOnly    bool             `json:"authoritative_only,omitempty" yaml:"authoritative_only,omitempty"`
+	OmitRaw              bool             `json:"omit_raw,omitempty" yaml:"omit_raw,omitempty"`
+	InventoryProfile     string           `json:"inventory_profile,omitempty" yaml:"inventory_profile,omitempty"`
 	EDNS                 EDNSOptions      `json:"edns,omitempty" yaml:"edns,omitempty"`
 	Transfer             TransferOptions  `json:"transfer,omitempty" yaml:"transfer,omitempty"`
 	Globalping           bool             `json:"globalping,omitempty" yaml:"globalping,omitempty"`
@@ -138,40 +155,460 @@ type DNSTraceHop struct {
 
 // DNSOperationResult is the common result for every DNS engine operation.
 type DNSOperationResult struct {
-	Mode        string                 `json:"mode" yaml:"mode"`
-	Messages    []DNSMessage           `json:"messages,omitempty" yaml:"messages,omitempty"`
-	Inventory   *DNSResult             `json:"inventory,omitempty" yaml:"inventory,omitempty"`
-	Differences []DNSDifference        `json:"differences,omitempty" yaml:"differences,omitempty"`
-	Trace       []DNSTraceHop          `json:"trace,omitempty" yaml:"trace,omitempty"`
-	Transfer    *DNSResult             `json:"transfer,omitempty" yaml:"transfer,omitempty"`
-	Warnings    []string               `json:"warnings,omitempty" yaml:"warnings,omitempty"`
-	Remote      []RemoteDNSMeasurement `json:"remote,omitempty" yaml:"remote,omitempty"`
+	DNSSECHygiene    *DNSSECHygiene         `json:"dnssec_hygiene,omitempty" yaml:"dnssec_hygiene,omitempty"`
+	DelegationHealth *DelegationHealth      `json:"delegation_health,omitempty" yaml:"delegation_health,omitempty"`
+	ConsensusGroups  []DNSConsensusGroup    `json:"consensus_groups,omitempty" yaml:"consensus_groups,omitempty"`
+	ConsensusSplit   bool                   `json:"consensus_split,omitempty" yaml:"consensus_split,omitempty"`
+	ConsensusAnswers []string               `json:"consensus_answers,omitempty" yaml:"consensus_answers,omitempty"`
+	Mode             string                 `json:"mode" yaml:"mode"`
+	Messages         []DNSMessage           `json:"messages,omitempty" yaml:"messages,omitempty"`
+	Inventory        *DNSResult             `json:"inventory,omitempty" yaml:"inventory,omitempty"`
+	Differences      []DNSDifference        `json:"differences,omitempty" yaml:"differences,omitempty"`
+	Trace            []DNSTraceHop          `json:"trace,omitempty" yaml:"trace,omitempty"`
+	Transfer         *DNSResult             `json:"transfer,omitempty" yaml:"transfer,omitempty"`
+	Warnings         []string               `json:"warnings,omitempty" yaml:"warnings,omitempty"`
+	Remote           []RemoteDNSMeasurement `json:"remote,omitempty" yaml:"remote,omitempty"`
 }
 
 type nativeDNSProvider struct {
-	networkPolicy  NetworkPolicy
-	httpClient     *http.Client
-	exchangeFunc   func(context.Context, *mdns.Msg, resolverSpec) (*mdns.Msg, []byte, error)
-	exchangeSlots  chan struct{}
-	transportMu    sync.Mutex
-	h3Transports   map[string]*http3.Transport
-	doqConnections map[string]*quic.Conn
-	dnscryptInfo   map[string]*dnscrypt.ResolverInfo
+	networkPolicy    NetworkPolicy
+	httpClient       *http.Client
+	exchangeFunc     func(context.Context, *mdns.Msg, resolverSpec) (*mdns.Msg, []byte, error)
+	tlsConfigFunc    func(serverName string) *tls.Config
+	doqTLSConfigFunc func(serverName string) *tls.Config
+	doqDialFunc      func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error)
+	trustAnchors     []mdns.DS
+	exchangeSlots    chan struct{}
+	auxExchangeSlots chan struct{}
+	transportMu      sync.Mutex
+	closed           bool
+	h3Transports     map[string]*http3.Transport
+	doqConnections   map[string]*quic.Conn
+	doqDials         map[string]*doqDialCall
+	dnscryptInfo     map[string]*dnscrypt.ResolverInfo
+	connPool         dnsConnPool
+	dnssecCache      dnssecKeyCache
+	lookupCache      dnsLookupCache
+}
+
+type doqDialCall struct {
+	done    chan struct{}
+	waiters int
+	cancel  context.CancelFunc
+	conn    *quic.Conn
+	err     error
+}
+
+type pooledDNSConn struct {
+	conn     *mdns.Conn
+	lastUsed time.Time
+}
+
+type dnsConnPool struct {
+	mu     sync.Mutex
+	closed bool
+	idle   map[string][]pooledDNSConn
+	total  int
+}
+
+func (pool *dnsConnPool) get(key string, now time.Time) *mdns.Conn {
+	var expired []*mdns.Conn
+	pool.mu.Lock()
+	if pool.closed {
+		pool.mu.Unlock()
+		return nil
+	}
+	var chosen *mdns.Conn
+	for list := pool.idle[key]; len(list) > 0; list = pool.idle[key] {
+		last := len(list) - 1
+		item := list[last]
+		if last == 0 {
+			delete(pool.idle, key)
+		} else {
+			pool.idle[key] = list[:last]
+		}
+		pool.total--
+		if now.Sub(item.lastUsed) > dnsConnPoolIdleTimeout {
+			expired = append(expired, item.conn)
+			continue
+		}
+		chosen = item.conn
+		break
+	}
+	pool.mu.Unlock()
+	for _, conn := range expired {
+		_ = conn.Close()
+	}
+	return chosen
+}
+
+func (pool *dnsConnPool) put(key string, conn *mdns.Conn, now time.Time) {
+	if conn == nil {
+		return
+	}
+	var toClose []*mdns.Conn
+	pool.mu.Lock()
+	if pool.closed {
+		pool.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	if pool.idle == nil {
+		pool.idle = make(map[string][]pooledDNSConn)
+	}
+	if pool.total >= dnsConnPoolMaxIdleTotal {
+		toClose = append(toClose, pool.pruneExpiredLocked(now)...)
+	}
+	if len(pool.idle[key]) >= dnsConnPoolMaxIdlePerKey {
+		pool.mu.Unlock()
+		_ = conn.Close()
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+		return
+	}
+	if pool.total >= dnsConnPoolMaxIdleTotal {
+		if evicted := pool.evictOldestLocked(); evicted != nil {
+			toClose = append(toClose, evicted)
+		}
+	}
+	_ = conn.SetDeadline(time.Time{})
+	pool.idle[key] = append(pool.idle[key], pooledDNSConn{conn: conn, lastUsed: now})
+	pool.total++
+	pool.mu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+}
+
+func (pool *dnsConnPool) pruneExpiredLocked(now time.Time) []*mdns.Conn {
+	var expired []*mdns.Conn
+	for key, list := range pool.idle {
+		kept := list[:0]
+		for _, item := range list {
+			if now.Sub(item.lastUsed) > dnsConnPoolIdleTimeout {
+				expired = append(expired, item.conn)
+				pool.total--
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if len(kept) == 0 {
+			delete(pool.idle, key)
+		} else {
+			pool.idle[key] = kept
+		}
+	}
+	return expired
+}
+
+func (pool *dnsConnPool) evictOldestLocked() *mdns.Conn {
+	var oldestKey string
+	var oldestTime time.Time
+	found := false
+	for key, list := range pool.idle {
+		if len(list) == 0 {
+			continue
+		}
+		if !found || list[0].lastUsed.Before(oldestTime) {
+			oldestKey, oldestTime, found = key, list[0].lastUsed, true
+		}
+	}
+	if !found {
+		return nil
+	}
+	list := pool.idle[oldestKey]
+	evicted := list[0].conn
+	if len(list) == 1 {
+		delete(pool.idle, oldestKey)
+	} else {
+		pool.idle[oldestKey] = list[1:]
+	}
+	pool.total--
+	return evicted
+}
+
+func (pool *dnsConnPool) closeAll() {
+	pool.mu.Lock()
+	pool.closed = true
+	toClose := make([]*mdns.Conn, 0, pool.total)
+	for key, list := range pool.idle {
+		for _, item := range list {
+			toClose = append(toClose, item.conn)
+		}
+		delete(pool.idle, key)
+	}
+	pool.total = 0
+	pool.mu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
+type dnsLookupCacheKey struct {
+	resolver string
+	name     string
+	typeID   uint16
+	class    uint16
+}
+
+type dnsLookupCacheEntry struct {
+	message    DNSMessage
+	rawOmitted bool
+	expiresAt  time.Time
+}
+
+type dnsLookupCache struct {
+	mu         sync.Mutex
+	closed     bool
+	generation uint64
+	entries    map[dnsLookupCacheKey]dnsLookupCacheEntry
+	nowFunc    func() time.Time
+}
+
+func (cache *dnsLookupCache) currentTime() time.Time {
+	if cache.nowFunc != nil {
+		return cache.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (cache *dnsLookupCache) get(key dnsLookupCacheKey, omitRaw bool) (DNSMessage, bool) {
+	message, _, ok := cache.getWithGeneration(key, omitRaw)
+	return message, ok
+}
+
+func (cache *dnsLookupCache) getWithGeneration(key dnsLookupCacheKey, omitRaw bool) (DNSMessage, uint64, bool) {
+	cache.mu.Lock()
+	gen := cache.generation
+	if cache.closed {
+		cache.mu.Unlock()
+		return DNSMessage{}, gen, false
+	}
+	now := cache.currentTime()
+	entry, ok := cache.entries[key]
+	if !ok {
+		cache.mu.Unlock()
+		return DNSMessage{}, gen, false
+	}
+	if !entry.expiresAt.After(now) {
+		delete(cache.entries, key)
+		cache.mu.Unlock()
+		return DNSMessage{}, gen, false
+	}
+	if entry.rawOmitted && !omitRaw {
+		cache.mu.Unlock()
+		return DNSMessage{}, gen, false
+	}
+	cache.mu.Unlock()
+	return cloneDNSMessage(entry.message, omitRaw), gen, true
+}
+
+func (cache *dnsLookupCache) put(key dnsLookupCacheKey, message DNSMessage, rawOmitted bool) {
+	cache.putChecked(key, message, rawOmitted, 0, false)
+}
+
+func (cache *dnsLookupCache) putForGeneration(key dnsLookupCacheKey, message DNSMessage, rawOmitted bool, expectedGen uint64) {
+	cache.putChecked(key, message, rawOmitted, expectedGen, true)
+}
+
+func (cache *dnsLookupCache) putChecked(key dnsLookupCacheKey, message DNSMessage, rawOmitted bool, expectedGen uint64, checkGen bool) {
+	ttl := dnsCacheTTL(message)
+	if ttl <= 0 {
+		return
+	}
+	if ttl > dnsLookupCacheMaxTTL {
+		ttl = dnsLookupCacheMaxTTL
+	}
+	stored := cloneDNSMessage(message, rawOmitted)
+	cache.mu.Lock()
+	if cache.closed || (checkGen && cache.generation != expectedGen) {
+		cache.mu.Unlock()
+		return
+	}
+	now := cache.currentTime()
+	expiresAt := now.Add(ttl)
+	if cache.entries == nil {
+		cache.entries = make(map[dnsLookupCacheKey]dnsLookupCacheEntry)
+	}
+	if _, exists := cache.entries[key]; !exists && len(cache.entries) >= dnsLookupCacheMaxEntries {
+		cache.evictExpiredOrOldestLocked(now)
+	}
+	cache.entries[key] = dnsLookupCacheEntry{message: stored, rawOmitted: rawOmitted, expiresAt: expiresAt}
+	cache.mu.Unlock()
+}
+
+func (cache *dnsLookupCache) evictExpiredOrOldestLocked(now time.Time) {
+	for k, existing := range cache.entries {
+		if !existing.expiresAt.After(now) {
+			delete(cache.entries, k)
+		}
+	}
+	if len(cache.entries) < dnsLookupCacheMaxEntries {
+		return
+	}
+	var oldestKey dnsLookupCacheKey
+	var oldestExpiry time.Time
+	first := true
+	for k, existing := range cache.entries {
+		if first || existing.expiresAt.Before(oldestExpiry) {
+			oldestKey, oldestExpiry, first = k, existing.expiresAt, false
+		}
+	}
+	delete(cache.entries, oldestKey)
+}
+
+func (cache *dnsLookupCache) clear() {
+	cache.mu.Lock()
+	cache.generation++
+	clear(cache.entries)
+	cache.mu.Unlock()
+}
+
+func (cache *dnsLookupCache) close() {
+	cache.mu.Lock()
+	cache.closed = true
+	cache.generation++
+	clear(cache.entries)
+	cache.mu.Unlock()
+}
+
+func dnsMessageHasRequestedType(message DNSMessage) bool {
+	if strings.EqualFold(message.Type, "ANY") {
+		return len(message.Answer) > 0
+	}
+	for _, record := range message.Answer {
+		if strings.EqualFold(record.Type, message.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+func minDNSRecordTTL(sections ...[]DNSRecord) (uint32, bool) {
+	var minTTL uint32
+	found := false
+	for _, section := range sections {
+		for _, record := range section {
+			if record.TTL == 0 {
+				return 0, false
+			}
+			if !found || record.TTL < minTTL {
+				minTTL = record.TTL
+				found = true
+			}
+		}
+	}
+	return minTTL, found
+}
+
+func negativeSOATTL(authority []DNSRecord) (uint32, bool) {
+	var negTTL uint32
+	foundSOA := false
+	for _, record := range authority {
+		if !strings.EqualFold(record.Type, "SOA") {
+			continue
+		}
+		fields := strings.Fields(record.Value)
+		if len(fields) < 7 {
+			continue
+		}
+		minttl, err := strconv.ParseUint(fields[6], 10, 32)
+		if err != nil {
+			continue
+		}
+		ttl := record.TTL
+		if uint32(minttl) < ttl {
+			ttl = uint32(minttl)
+		}
+		if ttl == 0 {
+			return 0, false
+		}
+		if !foundSOA || ttl < negTTL {
+			negTTL = ttl
+			foundSOA = true
+		}
+	}
+	return negTTL, foundSOA
+}
+
+func dnsCacheTTL(message DNSMessage) time.Duration {
+	if !usableDNSMessage(message, false) || message.Flags.Truncated {
+		return 0
+	}
+	if message.Rcode == "NOERROR" && dnsMessageHasRequestedType(message) {
+		minTTL, ok := minDNSRecordTTL(message.Answer, message.Authority, message.Additional)
+		if !ok {
+			return 0
+		}
+		return time.Duration(minTTL) * time.Second
+	}
+	negTTL, ok := negativeSOATTL(message.Authority)
+	if !ok {
+		return 0
+	}
+	secTTL, ok := minDNSRecordTTL(message.Answer, message.Authority, message.Additional)
+	if !ok {
+		return 0
+	}
+	if secTTL < negTTL {
+		negTTL = secTTL
+	}
+	return time.Duration(negTTL) * time.Second
+}
+
+func cloneDNSRecords(records []DNSRecord) []DNSRecord {
+	if len(records) == 0 {
+		return nil
+	}
+	return append([]DNSRecord(nil), records...)
+}
+
+func cloneStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	return append([]string(nil), values...)
+}
+
+func cloneDNSMessage(message DNSMessage, omitRaw bool) DNSMessage {
+	cloned := message
+	cloned.Answer = cloneDNSRecords(message.Answer)
+	cloned.Authority = cloneDNSRecords(message.Authority)
+	cloned.Additional = cloneDNSRecords(message.Additional)
+	cloned.ExtendedErrors = cloneStrings(message.ExtendedErrors)
+	if omitRaw || len(message.Raw) == 0 {
+		cloned.Raw = nil
+	} else {
+		cloned.Raw = append([]byte(nil), message.Raw...)
+	}
+	return cloned
 }
 
 func newNativeDNSProvider(policy NetworkPolicy) DNSProvider {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxConnsPerHost = 16
 	transport.MaxIdleConnsPerHost = 8
-	return &nativeDNSProvider{networkPolicy: policy,
-		httpClient: &http.Client{Timeout: dnsQueryTimeout, Transport: transport}, exchangeSlots: make(chan struct{}, 16),
-		h3Transports: make(map[string]*http3.Transport), doqConnections: make(map[string]*quic.Conn), dnscryptInfo: make(map[string]*dnscrypt.ResolverInfo),
+	return &nativeDNSProvider{
+		networkPolicy:    policy,
+		httpClient:       &http.Client{Timeout: dnsQueryTimeout, Transport: transport},
+		exchangeSlots:    make(chan struct{}, 16),
+		auxExchangeSlots: make(chan struct{}, 16),
+		h3Transports:     make(map[string]*http3.Transport),
+		doqConnections:   make(map[string]*quic.Conn),
+		doqDials:         make(map[string]*doqDialCall),
+		dnscryptInfo:     make(map[string]*dnscrypt.ResolverInfo),
 	}
 }
 
 func (provider *nativeDNSProvider) Close() error {
 	provider.transportMu.Lock()
-	defer provider.transportMu.Unlock()
+	provider.closed = true
+	dialCancels := make([]context.CancelFunc, 0, len(provider.doqDials))
+	for key, call := range provider.doqDials {
+		dialCancels = append(dialCancels, call.cancel)
+		delete(provider.doqDials, key)
+	}
 	for key, transport := range provider.h3Transports {
 		_ = transport.Close()
 		delete(provider.h3Transports, key)
@@ -181,6 +618,13 @@ func (provider *nativeDNSProvider) Close() error {
 		delete(provider.doqConnections, key)
 	}
 	clear(provider.dnscryptInfo)
+	provider.transportMu.Unlock()
+	for _, cancel := range dialCancels {
+		cancel()
+	}
+	provider.connPool.closeAll()
+	provider.dnssecCache.close()
+	provider.lookupCache.close()
 	if provider.httpClient != nil {
 		if transport, ok := provider.httpClient.Transport.(*http.Transport); ok {
 			transport.CloseIdleConnections()
@@ -197,20 +641,29 @@ type resolverSpec struct {
 	serverName string
 }
 
+func resolverCacheKey(resolver resolverSpec) string {
+	return resolver.transport + "|" + resolver.address + "|" + resolver.url + "|" + resolver.serverName + "|" + resolver.original
+}
+
 func (provider *nativeDNSProvider) Query(ctx context.Context, name string, options DNSOptions) (*DNSOperationResult, error) {
 	types, class, resolvers, strategy, err := normalizeDNSOperation(options)
 	if err != nil {
 		return nil, lookupError(ErrorInvalidInput, err.Error(), nil)
 	}
+	return provider.queryPrepared(ctx, name, types, class, resolvers, strategy, options)
+}
+
+func (provider *nativeDNSProvider) queryPrepared(ctx context.Context, name string, types []uint16, class uint16, resolvers []resolverSpec, strategy ResolverStrategy, options DNSOptions) (*DNSOperationResult, error) {
 	result := &DNSOperationResult{Mode: "query"}
-	for _, typeID := range types {
-		messages := provider.queryResolvers(ctx, name, typeID, class, resolvers, strategy, options)
-		result.Messages = append(result.Messages, messages...)
-	}
+	result.Messages = provider.queryTypes(ctx, name, types, class, resolvers, strategy, options)
+	defer provider.attachHygiene(result, options.EDNS.DNSSEC)
 	if strategy == ResolverConsensus {
-		result.Differences = compareDNSMessages(result.Messages)
+		result.compareMessages(options.AuthoritativeOnly)
 	}
 	if len(result.Messages) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, lookupError(ErrorUnavailable, "no DNS query completed", nil)
 	}
 	if options.AuthoritativeOnly {
@@ -228,13 +681,17 @@ func (provider *nativeDNSProvider) Query(ctx context.Context, name string, optio
 			succeeded++
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	if options.Globalping {
 		remote, remoteErr := queryGlobalping(ctx, name, types, options)
 		result.Remote = append(result.Remote, remote...)
+		// Globalping aggregates HTTP failures into an availability error.
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		if remoteErr != nil {
-			if succeeded == 0 {
-				return result, remoteErr
-			}
 			return result, remoteErr
 		}
 	}
@@ -244,46 +701,90 @@ func (provider *nativeDNSProvider) Query(ctx context.Context, name string, optio
 	return result, nil
 }
 
+func (provider *nativeDNSProvider) queryTypes(ctx context.Context, name string, types []uint16, class uint16, resolvers []resolverSpec, strategy ResolverStrategy, options DNSOptions) []DNSMessage {
+	return provider.queryTypesCached(ctx, name, types, class, resolvers, strategy, options, false)
+}
+
+func (provider *nativeDNSProvider) queryTypesCached(ctx context.Context, name string, types []uint16, class uint16, resolvers []resolverSpec, strategy ResolverStrategy, options DNSOptions, forceCache bool) []DNSMessage {
+	if len(types) == 0 {
+		return nil
+	}
+	if len(types) == 1 {
+		return provider.queryResolversCached(ctx, name, types[0], class, resolvers, strategy, options, forceCache)
+	}
+	perType := make([][]DNSMessage, len(types))
+	var group sync.WaitGroup
+	for index, typeID := range types {
+		group.Add(1)
+		go func(index int, typeID uint16) {
+			defer group.Done()
+			perType[index] = provider.queryResolversCached(ctx, name, typeID, class, resolvers, strategy, options, forceCache)
+		}(index, typeID)
+	}
+	group.Wait()
+	total := 0
+	for _, list := range perType {
+		total += len(list)
+	}
+	messages := make([]DNSMessage, 0, total)
+	for _, list := range perType {
+		messages = append(messages, list...)
+	}
+	return messages
+}
+
 func (provider *nativeDNSProvider) Inventory(ctx context.Context, zone string, options DNSOptions) (*DNSOperationResult, error) {
+	normOptions := options
+	normOptions.Types = []string{"A"}
+	_, class, resolvers, strategy, err := normalizeDNSOperation(normOptions)
+	if err != nil {
+		return nil, lookupError(ErrorInvalidInput, err.Error(), nil)
+	}
 	result := &DNSOperationResult{Mode: "inventory", Inventory: &DNSResult{Method: "inventory"}}
+	defer provider.attachHygiene(result, options.EDNS.DNSSEC)
 	remoteOptions := options
 	options.Globalping = false
 
-	wildcardQueries := make([]dnsQuery, 0, 5)
-	wildcardName := randomDNSLabel() + "." + zone
-	for _, typeID := range []uint16{mdns.TypeA, mdns.TypeAAAA, mdns.TypeTXT, mdns.TypeSRV, mdns.TypeHTTPS} {
-		wildcardQueries = append(wildcardQueries, dnsQuery{name: wildcardName, typeID: typeID, guessed: true})
+	patternQueries := dnsInventoryQueries(zone, options.InventoryProfile)
+	var wildcardJobs []inventoryQueryJob
+	if hasGuessedDNSQueries(patternQueries) {
+		wildcardJobs = inventoryWildcardJobs(zone, resolvers)
 	}
-	wildcards := make(map[string]struct{})
-	for _, response := range provider.runInventoryQueries(ctx, wildcardQueries, options) {
-		if response.err != nil || response.answer == nil {
-			continue
+	combined := make([]inventoryQueryJob, 0, len(wildcardJobs)+len(patternQueries))
+	combined = append(combined, wildcardJobs...)
+	for _, query := range patternQueries {
+		combined = append(combined, inventoryQueryJob{query: query, resolvers: resolvers, strategy: strategy})
+	}
+
+	combinedResponses := provider.runInventoryQueries(ctx, combined, class, options)
+	wildcardResponses := combinedResponses[:len(wildcardJobs)]
+	patternResponses := combinedResponses[len(wildcardJobs):]
+
+	wildcards := extractWildcardsByResolver(wildcardResponses)
+	targets, targetResolvers, suppressed, failedQueries, completed := provider.collectInventoryResponses(result, zone, patternResponses, wildcards, nil)
+	totalQueries := len(patternResponses)
+	followJobs := inventoryFollowUpJobs(zone, targets, targetResolvers, completed, resolvers, strategy)
+	if len(wildcardJobs) > 0 {
+		for _, query := range mxTLSAQueries(zone, result.Inventory.Records) {
+			followJobs = append(followJobs, inventoryQueryJob{query: query, resolvers: resolvers, strategy: strategy})
 		}
-		for _, message := range response.answer.Messages {
-			if !usableDNSMessage(message, false) {
-				continue
-			}
-			for _, record := range message.Answer {
-				wildcards[dnsRecordSignature(record)] = struct{}{}
-			}
+		provider.collectParentCAA(ctx, result, zone, resolvers, class, options)
+	}
+	// Apex-only discovery needs a baseline only if it uncovered subdomain targets.
+	if len(wildcardJobs) == 0 {
+		if pending := guessedFollowUpResolvers(followJobs); len(pending) > 0 {
+			probes := inventoryWildcardJobs(zone, pending)
+			wildcards = extractWildcardsByResolver(provider.runInventoryQueries(ctx, probes, class, options))
 		}
 	}
 	if len(wildcards) > 0 {
 		result.Warnings = appendDNSWarning(result.Warnings, "wildcard DNS answers detected during discovery")
 	}
-
-	patternResponses := provider.runInventoryQueries(ctx, dnsPatternQueries(zone), options)
-	targets, suppressed, failedQueries := provider.collectInventoryResponses(result, zone, patternResponses, wildcards)
-	totalQueries := len(patternResponses)
-	if suppressed {
+	followResponses := provider.runInventoryQueries(ctx, followJobs, class, options)
+	_, _, followSuppressed, followFailures, _ := provider.collectInventoryResponses(result, zone, followResponses, wildcards, completed)
+	if suppressed || followSuppressed {
 		result.Warnings = appendDNSWarning(result.Warnings, "wildcard DNS answers were detected; matching guessed records were omitted")
 	}
-	follow := make([]dnsQuery, 0, len(targets)*2)
-	for _, target := range limitedDNSNames(targets, maximumDynamicDNSNames) {
-		follow = append(follow, dnsQuery{name: target, typeID: mdns.TypeA}, dnsQuery{name: target, typeID: mdns.TypeAAAA})
-	}
-	followResponses := provider.runInventoryQueries(ctx, follow, options)
-	_, _, followFailures := provider.collectInventoryResponses(result, zone, followResponses, nil)
 	failedQueries += followFailures
 	totalQueries += len(followResponses)
 
@@ -306,13 +807,113 @@ func (provider *nativeDNSProvider) Inventory(ctx context.Context, zone string, o
 	return result, nil
 }
 
-type inventoryResponse struct {
-	query  dnsQuery
-	answer *DNSOperationResult
-	err    error
+func (p *nativeDNSProvider) collectParentCAA(ctx context.Context, result *DNSOperationResult, zone string, resolvers []resolverSpec, class uint16, options DNSOptions) {
+	for _, m := range result.Messages {
+		if m.Type != "CAA" || !usableDNSMessage(m, options.AuthoritativeOnly) {
+			continue
+		}
+		chain := cnameChainOwners(m.Answer, zone)
+		if slices.ContainsFunc(m.Answer, func(r DNSRecord) bool { _, ok := chain[normalizeDNSName(r.Name)]; return ok && r.Type == "CAA" }) {
+			continue
+		}
+		for _, resolver := range resolvers {
+			if resolverSpecIdentity(resolver) != wildcardResolverKey(m) {
+				continue
+			}
+			records := inheritedCAA(zone, func(name string) ([]DNSRecord, bool) {
+				reply := p.exchange(ctx, name, mdns.TypeCAA, class, resolver, options)
+				result.Messages = append(result.Messages, reply)
+				if !usableDNSMessage(reply, options.AuthoritativeOnly) {
+					result.Warnings = appendDNSWarning(result.Warnings, "CAA parent lookup failed for "+name)
+					return nil, false
+				}
+				return reply.Answer, true
+			})
+			result.Inventory.Records = append(result.Inventory.Records, records...)
+			break
+		}
+	}
 }
 
-func (provider *nativeDNSProvider) runInventoryQueries(ctx context.Context, queries []dnsQuery, options DNSOptions) []inventoryResponse {
+func inventoryWildcardJobs(zone string, resolvers []resolverSpec) []inventoryQueryJob {
+	queries := dnsWildcardQueries(zone)
+	jobs := make([]inventoryQueryJob, len(queries))
+	for i, query := range queries {
+		jobs[i] = inventoryQueryJob{query: query, resolvers: resolvers, strategy: ResolverAll}
+	}
+	return jobs
+}
+
+func guessedFollowUpResolvers(jobs []inventoryQueryJob) []resolverSpec {
+	var resolvers []resolverSpec
+	seen := make(map[resolverSpec]bool)
+	for _, job := range jobs {
+		if !job.query.guessed {
+			continue
+		}
+		for _, resolver := range job.resolvers {
+			if !seen[resolver] {
+				resolvers = append(resolvers, resolver)
+				seen[resolver] = true
+			}
+		}
+	}
+	return resolvers
+}
+
+func wildcardResolverKey(message DNSMessage) string {
+	return message.Resolver + "\x00" + message.Server
+}
+
+func resolverSpecIdentity(resolver resolverSpec) string {
+	return resolver.original + "\x00" + resolver.address
+}
+
+func extractWildcardsByResolver(responses []inventoryResponse) map[string]map[string]struct{} {
+	wildcards := make(map[string]map[string]struct{})
+	for _, response := range responses {
+		if response.answer == nil {
+			continue
+		}
+		for _, message := range response.answer.Messages {
+			if !usableDNSMessage(message, false) {
+				continue
+			}
+			key := wildcardResolverKey(message)
+			for _, record := range message.Answer {
+				signatures := wildcards[key]
+				if signatures == nil {
+					signatures = make(map[string]struct{})
+					wildcards[key] = signatures
+				}
+				signatures[dnsRecordSignature(record)] = struct{}{}
+			}
+		}
+	}
+	return wildcards
+}
+
+type inventoryQueryJob struct {
+	query          dnsQuery
+	resolvers      []resolverSpec
+	strategy       ResolverStrategy
+	priorSucceeded bool
+}
+
+type inventoryCompletionKey struct {
+	resolver string
+	name     string
+	typeID   uint16
+}
+
+type inventoryResponse struct {
+	query          dnsQuery
+	answer         *DNSOperationResult
+	err            error
+	priorSucceeded bool
+}
+
+func (provider *nativeDNSProvider) runInventoryQueries(ctx context.Context, queries []inventoryQueryJob, class uint16, options DNSOptions) []inventoryResponse {
 	responses := make([]inventoryResponse, len(queries))
 	if len(queries) == 0 {
 		return responses
@@ -325,11 +926,11 @@ func (provider *nativeDNSProvider) runInventoryQueries(ctx context.Context, quer
 		go func() {
 			defer group.Done()
 			for index := range jobs {
-				query := queries[index]
+				job := queries[index]
 				queryOptions := options
-				queryOptions.Types = []string{mdns.TypeToString[query.typeID]}
-				answer, err := provider.Query(ctx, query.name, queryOptions)
-				responses[index] = inventoryResponse{query: query, answer: answer, err: err}
+				queryOptions.Types = []string{dnsTypeName(job.query.typeID)}
+				answer, err := provider.queryPrepared(ctx, job.query.name, []uint16{job.query.typeID}, class, job.resolvers, job.strategy, queryOptions)
+				responses[index] = inventoryResponse{query: job.query, answer: answer, err: err, priorSucceeded: job.priorSucceeded}
 			}
 		}()
 	}
@@ -347,52 +948,198 @@ func (provider *nativeDNSProvider) runInventoryQueries(ctx context.Context, quer
 	return responses
 }
 
-func (provider *nativeDNSProvider) collectInventoryResponses(result *DNSOperationResult, zone string, responses []inventoryResponse, wildcards map[string]struct{}) ([]string, bool, int) {
-	var targets []string
-	suppressed := false
-	failed := 0
-	for _, response := range responses {
-		if response.answer != nil {
-			result.Messages = append(result.Messages, response.answer.Messages...)
-		}
-		if response.err != nil {
-			failed++
-			if !errors.Is(response.err, context.Canceled) && !errors.Is(response.err, context.DeadlineExceeded) {
-				result.Warnings = appendDNSWarning(result.Warnings, response.err.Error())
-			}
-			continue
-		}
-		if response.answer == nil {
-			failed++
-			continue
-		}
-		for _, message := range response.answer.Messages {
-			if !usableDNSMessage(message, false) {
-				continue
-			}
-			for _, record := range message.Answer {
-				if !inDNSZone(record.Name, zone) {
+func inventoryFollowUpJobs(zone string, targets []string, targetResolvers map[string]map[string]struct{}, completed map[inventoryCompletionKey]struct{}, resolvers []resolverSpec, strategy ResolverStrategy) []inventoryQueryJob {
+	names := limitedDNSNames(targets, maximumDynamicDNSNames)
+	normalizedZone := normalizeDNSName(zone)
+	jobs := make([]inventoryQueryJob, 0, len(names)*2)
+	for _, name := range names {
+		normalized := normalizeDNSName(name)
+		advertisers := targetResolvers[normalized]
+		for _, typeID := range []uint16{mdns.TypeA, mdns.TypeAAAA} {
+			var advertiserPending, otherPending []resolverSpec
+			anyCompleted := false
+			allAdvertisersCompleted := len(advertisers) > 0
+			for _, resolver := range resolvers {
+				key := inventoryCompletionKey{
+					resolver: resolverSpecIdentity(resolver),
+					name:     normalized,
+					typeID:   typeID,
+				}
+				if _, done := completed[key]; done {
+					anyCompleted = true
 					continue
 				}
-				if response.query.guessed && wildcards != nil {
-					if _, matched := wildcards[dnsRecordSignature(record)]; matched {
-						suppressed = true
-						continue
-					}
+				if _, advertised := advertisers[key.resolver]; advertised {
+					allAdvertisersCompleted = false
+					advertiserPending = append(advertiserPending, resolver)
+					continue
 				}
-				result.Inventory.Records = append(result.Inventory.Records, record)
-				if record.Type == "NS" && normalizeDNSName(record.Name) == normalizeDNSName(zone) {
-					result.Inventory.Nameservers = append(result.Inventory.Nameservers, normalizeDNSName(record.Value))
-				}
-				if target := dnsRecordValueTarget(record); target != "" && inDNSZone(target, zone) {
-					targets = append(targets, target)
-				}
+				otherPending = append(otherPending, resolver)
 			}
+			if len(advertiserPending) == 0 && len(otherPending) == 0 {
+				continue
+			}
+			if (strategy == ResolverFirst || strategy == ResolverFastest || strategy == ResolverRandom) && anyCompleted && allAdvertisersCompleted {
+				continue
+			}
+			jobStrategy := strategy
+			var pending []resolverSpec
+			switch {
+			case len(advertiserPending) > 0 && strategy == ResolverFastest:
+				pending = advertiserPending
+			case len(advertiserPending) > 0 && strategy == ResolverRandom:
+				pending = make([]resolverSpec, 0, len(advertiserPending)+len(otherPending))
+				pending = append(pending, shuffleResolverSpecs(advertiserPending)...)
+				pending = append(pending, shuffleResolverSpecs(otherPending)...)
+				jobStrategy = ResolverFirst
+			default:
+				pending = make([]resolverSpec, 0, len(advertiserPending)+len(otherPending))
+				pending = append(pending, advertiserPending...)
+				pending = append(pending, otherPending...)
+			}
+			jobs = append(jobs, inventoryQueryJob{
+				query:          dnsQuery{name: name, typeID: typeID, guessed: normalized != normalizedZone},
+				resolvers:      pending,
+				strategy:       jobStrategy,
+				priorSucceeded: anyCompleted,
+			})
 		}
 	}
-	targets = uniqueDNSNames(targets)
+	return jobs
+}
+
+type inventoryCollector struct {
+	result          *DNSOperationResult
+	zone            string
+	normalizedZone  string
+	wildcards       map[string]map[string]struct{}
+	skipCompleted   map[inventoryCompletionKey]struct{}
+	targets         []string
+	targetResolvers map[string]map[string]struct{}
+	completed       map[inventoryCompletionKey]struct{}
+	suppressed      bool
+	failed          int
+}
+
+func (provider *nativeDNSProvider) collectInventoryResponses(result *DNSOperationResult, zone string, responses []inventoryResponse, wildcards map[string]map[string]struct{}, skipCompleted map[inventoryCompletionKey]struct{}) ([]string, map[string]map[string]struct{}, bool, int, map[inventoryCompletionKey]struct{}) {
+	collector := &inventoryCollector{
+		result:          result,
+		zone:            zone,
+		normalizedZone:  normalizeDNSName(zone),
+		wildcards:       wildcards,
+		skipCompleted:   skipCompleted,
+		targetResolvers: make(map[string]map[string]struct{}),
+		completed:       make(map[inventoryCompletionKey]struct{}, len(responses)),
+	}
+	for _, response := range responses {
+		collector.collectResponse(response)
+	}
+	targets := uniqueDNSNames(collector.targets)
 	sort.Strings(targets)
-	return targets, suppressed, failed
+	return targets, collector.targetResolvers, collector.suppressed, collector.failed, collector.completed
+}
+
+func (c *inventoryCollector) collectResponse(response inventoryResponse) {
+	if response.answer != nil {
+		c.result.Messages = append(c.result.Messages, response.answer.Messages...)
+	}
+	if response.err != nil {
+		c.recordFailure(response.err, response.priorSucceeded)
+		return
+	}
+	if response.answer == nil {
+		if !response.priorSucceeded {
+			c.failed++
+		}
+		return
+	}
+	queryName := normalizeDNSName(response.query.name)
+	for _, message := range response.answer.Messages {
+		c.collectMessage(response.query, queryName, message)
+	}
+}
+
+func (c *inventoryCollector) recordFailure(err error, priorSucceeded bool) {
+	if priorSucceeded {
+		return
+	}
+	c.failed++
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		c.result.Warnings = appendDNSWarning(c.result.Warnings, err.Error())
+	}
+}
+
+func (c *inventoryCollector) collectMessage(query dnsQuery, queryName string, message DNSMessage) {
+	if !usableDNSMessage(message, false) {
+		return
+	}
+	resolverKey := wildcardResolverKey(message)
+	compKey := inventoryCompletionKey{
+		resolver: resolverKey,
+		name:     queryName,
+		typeID:   query.typeID,
+	}
+	if _, alreadyDone := c.skipCompleted[compKey]; alreadyDone {
+		return
+	}
+	c.completed[compKey] = struct{}{}
+	resolverWildcards := c.wildcards[resolverKey]
+	chainOwners := cnameChainOwners(message.Answer, query.name)
+	queryInZone := inDNSZone(query.name, c.zone)
+	for _, record := range message.Answer {
+		if query.typeID == mdns.TypeTLSA && !queryInZone {
+			if _, ok := chainOwners[normalizeDNSName(record.Name)]; !ok || record.Type != "TLSA" {
+				continue
+			}
+		}
+		c.collectRecord(record, query.guessed, queryInZone || query.typeID == mdns.TypeTLSA, resolverKey, resolverWildcards, chainOwners)
+	}
+}
+
+func (c *inventoryCollector) collectRecord(record DNSRecord, guessed, queryInZone bool, resolverKey string, resolverWildcards, chainOwners map[string]struct{}) {
+	if !inventoryRecordPermitted(record, c.zone, queryInZone, chainOwners) {
+		return
+	}
+	if guessed && isWildcardRecord(record, resolverWildcards) {
+		c.suppressed = true
+		return
+	}
+	c.result.Inventory.Records = append(c.result.Inventory.Records, record)
+	if record.Type == "NS" && normalizeDNSName(record.Name) == c.normalizedZone {
+		c.result.Inventory.Nameservers = append(c.result.Inventory.Nameservers, normalizeDNSName(record.Value))
+	}
+	c.recordFollowUpTarget(record, resolverKey)
+}
+
+func inventoryRecordPermitted(record DNSRecord, zone string, queryInZone bool, chainOwners map[string]struct{}) bool {
+	if inDNSZone(record.Name, zone) {
+		return true
+	}
+	// Hosted policy providers commonly CNAME _dmarc, _mta-sts, _smtp._tls,
+	// or DKIM policy names outside the zone. Keep only answer records bound to
+	// this query's CNAME chain; unrelated out-of-zone data remains excluded.
+	_, chained := chainOwners[normalizeDNSName(record.Name)]
+	return queryInZone && chained
+}
+
+func isWildcardRecord(record DNSRecord, resolverWildcards map[string]struct{}) bool {
+	if len(resolverWildcards) == 0 {
+		return false
+	}
+	_, matched := resolverWildcards[dnsRecordSignature(record)]
+	return matched
+}
+
+func (c *inventoryCollector) recordFollowUpTarget(record DNSRecord, resolverKey string) {
+	target := dnsRecordValueTarget(record)
+	if target == "" || !inDNSZone(target, c.zone) {
+		return
+	}
+	c.targets = append(c.targets, target)
+	if c.targetResolvers[target] == nil {
+		c.targetResolvers[target] = make(map[string]struct{})
+	}
+	c.targetResolvers[target][resolverKey] = struct{}{}
 }
 
 func dnsRecordValueTarget(record DNSRecord) string {
@@ -432,24 +1179,40 @@ func (provider *nativeDNSProvider) Compare(ctx context.Context, name string, opt
 		return nil, lookupError(ErrorInvalidInput, err.Error(), nil)
 	}
 	result := &DNSOperationResult{Mode: "compare"}
-	query := func(peers []resolverSpec) {
-		for _, typeID := range types {
-			result.Messages = append(result.Messages, provider.queryResolvers(ctx, name, typeID, class, peers, ResolverAll, options)...)
-		}
-	}
+	defer provider.attachHygiene(result, options.EDNS.DNSSEC)
+	var recursiveMessages, authorityMessages []DNSMessage
+	var discoverErr error
+	var group sync.WaitGroup
 	if useRecursive {
-		query(resolvers)
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			recursiveMessages = provider.queryTypes(ctx, name, types, class, resolvers, ResolverAll, options)
+		}()
 	}
 	if discover {
-		peers, err := provider.discoverAuthorities(ctx, name, options, true)
-		if err != nil {
-			if !implicit {
-				return result, err
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			peers, err := provider.discoverAuthoritiesWithResolvers(ctx, name, options, resolvers, true)
+			if err != nil {
+				discoverErr = err
+				return
 			}
-			result.Warnings = append(result.Warnings, "authoritative discovery failed: "+err.Error())
-		} else {
-			query(peers)
+			authorityMessages = provider.queryTypes(ctx, name, types, class, peers, ResolverAll, options)
+		}()
+	}
+	group.Wait()
+	result.Messages = append(result.Messages, recursiveMessages...)
+	result.Messages = append(result.Messages, authorityMessages...)
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if discoverErr != nil {
+		if !implicit {
+			return result, discoverErr
 		}
+		result.Warnings = append(result.Warnings, "authoritative discovery failed: "+discoverErr.Error())
 	}
 	var remoteErr error
 	if options.Globalping {
@@ -460,21 +1223,21 @@ func (provider *nativeDNSProvider) Compare(ctx context.Context, name string, opt
 			result.Warnings = appendDNSWarning(result.Warnings, remoteErr.Error())
 		}
 	}
-	result.Differences = compareDNSMessages(result.Messages)
+	result.compareMessages(options.AuthoritativeOnly)
 	succeeded := 0
 	for _, message := range result.Messages {
 		if usableDNSMessage(message, options.AuthoritativeOnly) {
 			succeeded++
 		}
 	}
-	if succeeded == 0 && len(result.Remote) == 0 {
-		if remoteErr != nil {
-			return result, remoteErr
-		}
-		return result, lookupError(ErrorUnavailable, "all DNS resolvers failed", nil)
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	if remoteErr != nil {
 		return result, remoteErr
+	}
+	if succeeded == 0 && len(result.Remote) == 0 {
+		return result, lookupError(ErrorUnavailable, "all DNS resolvers failed", nil)
 	}
 	return result, nil
 }
@@ -489,9 +1252,15 @@ func (provider *nativeDNSProvider) Trace(ctx context.Context, name string, optio
 	typeID := types[0]
 	servers := append([]string(nil), rootServerAddresses...)
 	zone := "."
+	var parent DNSMessage
+	var delegated []string
 	result := &DNSOperationResult{Mode: "trace"}
+	defer provider.attachHygiene(result, true)
 	seen := make(map[string]bool)
-	for depth := 0; depth < 32 && len(servers) > 0; depth++ {
+	for depth := 0; depth < 32 && len(servers) > 0; {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		server := servers[0]
 		servers = servers[1:]
 		key := zone + "|" + server
@@ -508,12 +1277,19 @@ func (provider *nativeDNSProvider) Trace(ctx context.Context, name string, optio
 		hop := DNSTraceHop{Zone: zone, Server: server, Duration: message.Duration, Rcode: message.Rcode, DNSSEC: traceDNSSECState(message), Error: message.Error}
 		result.Messages = append(result.Messages, message)
 		if !usableDNSMessage(message, false) {
+			hop.Lame = len(delegated) > 0 && lameResponse(message)
 			result.Trace = append(result.Trace, hop)
+			if len(servers) == 0 && hop.Lame && class == mdns.ClassINET {
+				result.DelegationHealth = provider.delegationChecks(ctx, zone, parent, server, delegated, options)
+			}
 			continue
 		}
 		if message.Flags.Authoritative {
 			result.Trace = append(result.Trace, hop)
-			return result, nil
+			if len(delegated) > 0 && class == mdns.ClassINET {
+				result.DelegationHealth = provider.delegationChecks(ctx, zone, parent, server, delegated, options)
+			}
+			return result, ctx.Err()
 		}
 		referralZone := traceReferral(name, zone, message, &hop, provider.networkPolicy)
 		if strings.HasPrefix(hop.Glue, "missing") {
@@ -525,9 +1301,13 @@ func (provider *nativeDNSProvider) Trace(ctx context.Context, name string, optio
 			if len(servers) > 0 {
 				continue
 			}
+			if len(delegated) > 0 && class == mdns.ClassINET {
+				result.DelegationHealth = provider.delegationChecks(ctx, zone, parent, server, delegated, options)
+			}
 			return result, lookupError(ErrorProtocol, "iterative trace stopped without an answer or referral", nil)
 		}
 		result.Trace = append(result.Trace, hop)
+		depth++
 		zone = referralZone
 		servers = nil
 		for _, address := range hop.Addresses {
@@ -542,6 +1322,12 @@ func (provider *nativeDNSProvider) Trace(ctx context.Context, name string, optio
 				servers = append(servers, spec.address)
 			}
 		}
+		parent = message
+		servers = traceServers(servers)
+		delegated = servers
+	}
+	if len(servers) == 0 {
+		return result, lookupError(ErrorUnavailable, "iterative trace exhausted available nameservers", nil)
 	}
 	return result, lookupError(ErrorUnavailable, "iterative trace exceeded its delegation limit", nil)
 }
@@ -689,6 +1475,11 @@ func normalizeDNSOperation(options DNSOptions) ([]uint16, uint16, []resolverSpec
 	default:
 		return nil, 0, nil, "", fmt.Errorf("resolver strategy must be first, all, fastest, random, or consensus")
 	}
+	switch strings.ToLower(strings.TrimSpace(options.InventoryProfile)) {
+	case "", InventoryProfileStandard, InventoryProfileMinimal:
+	default:
+		return nil, 0, nil, "", fmt.Errorf("inventory profile must be standard or minimal")
+	}
 	return types, class, resolvers, strategy, nil
 }
 
@@ -798,23 +1589,29 @@ func usableDNSMessage(message DNSMessage, authoritative bool) bool {
 	return message.Error == "" && (!authoritative || message.Flags.Authoritative) && (message.Rcode == "NOERROR" || message.Rcode == "NXDOMAIN")
 }
 
-func (provider *nativeDNSProvider) queryResolvers(ctx context.Context, name string, typeID, class uint16, resolvers []resolverSpec, strategy ResolverStrategy, options DNSOptions) []DNSMessage {
-	if strategy == ResolverRandom {
-		resolvers = append([]resolverSpec(nil), resolvers...)
-		for index := len(resolvers) - 1; index > 0; index-- {
-			n, err := cryptorand.Int(cryptorand.Reader, big.NewInt(int64(index+1)))
-			if err == nil {
-				resolvers[index], resolvers[n.Int64()] = resolvers[n.Int64()], resolvers[index]
-			}
+func shuffleResolverSpecs(resolvers []resolverSpec) []resolverSpec {
+	shuffled := append([]resolverSpec(nil), resolvers...)
+	for index := len(shuffled) - 1; index > 0; index-- {
+		n, err := cryptorand.Int(cryptorand.Reader, big.NewInt(int64(index+1)))
+		if err == nil {
+			shuffled[index], shuffled[n.Int64()] = shuffled[n.Int64()], shuffled[index]
 		}
+	}
+	return shuffled
+}
+
+func (provider *nativeDNSProvider) queryResolversCached(ctx context.Context, name string, typeID, class uint16, resolvers []resolverSpec, strategy ResolverStrategy, options DNSOptions, forceCache bool) []DNSMessage {
+	if strategy == ResolverRandom {
+		resolvers = shuffleResolverSpecs(resolvers)
 		strategy = ResolverFirst
 	}
+	cacheable := (forceCache || typeID == mdns.TypePTR) && canCacheDNSLookup(class, options)
 	if strategy == ResolverFirst {
 		var messages []DNSMessage
 		for _, resolver := range resolvers {
-			message := provider.exchange(ctx, name, typeID, class, resolver, options)
+			message := provider.exchangeWithCache(ctx, name, typeID, class, resolver, options, cacheable)
 			messages = append(messages, message)
-			if usableDNSMessage(message, options.AuthoritativeOnly) {
+			if usableDNSMessage(message, options.AuthoritativeOnly) || ctx.Err() != nil {
 				break
 			}
 		}
@@ -833,7 +1630,7 @@ func (provider *nativeDNSProvider) queryResolvers(ctx context.Context, name stri
 	defer cancel()
 	for index, resolver := range resolvers {
 		go func(index int, resolver resolverSpec) {
-			channel <- indexed{index: index, message: provider.exchange(queryContext, name, typeID, class, resolver, options)}
+			channel <- indexed{index: index, message: provider.exchangeWithCache(queryContext, name, typeID, class, resolver, options, cacheable)}
 		}(index, resolver)
 	}
 	if strategy == ResolverFastest {
@@ -856,7 +1653,63 @@ func (provider *nativeDNSProvider) queryResolvers(ctx context.Context, name stri
 	return messages
 }
 
+func canCacheDNSLookup(class uint16, options DNSOptions) bool {
+	if class != mdns.ClassINET {
+		return false
+	}
+	if options.Recursive != nil && !*options.Recursive {
+		return false
+	}
+	if options.AuthoritativeOnly || options.CheckingDisabled || options.EDNS.DNSSEC {
+		return false
+	}
+	if options.EDNS.NSID || options.EDNS.Cookie != "" || options.EDNS.ECS != "" || options.EDNS.BufferSize != 0 || options.EDNS.Padding != 0 {
+		return false
+	}
+	return true
+}
+
 func (provider *nativeDNSProvider) exchange(ctx context.Context, name string, typeID, class uint16, resolver resolverSpec, options DNSOptions) DNSMessage {
+	cacheable := typeID == mdns.TypePTR && canCacheDNSLookup(class, options)
+	return provider.exchangeWithCache(ctx, name, typeID, class, resolver, options, cacheable)
+}
+
+func dnsErrorMessage(name string, typeID, class uint16, resolver resolverSpec, err error) DNSMessage {
+	return DNSMessage{
+		Name:      normalizeDNSName(name),
+		Type:      dnsTypeName(typeID),
+		Class:     dnsClassName(class),
+		Resolver:  resolver.original,
+		Transport: resolver.transport,
+		Server:    resolver.address,
+		Error:     err.Error(),
+		DNSSEC:    "indeterminate",
+	}
+}
+
+func (provider *nativeDNSProvider) exchangeWithCache(ctx context.Context, name string, typeID, class uint16, resolver resolverSpec, options DNSOptions, cacheable bool) DNSMessage {
+	if err := ctx.Err(); err != nil {
+		return dnsErrorMessage(name, typeID, class, resolver, err)
+	}
+	var cacheKey dnsLookupCacheKey
+	var cacheGen uint64
+	if cacheable {
+		cacheKey = dnsLookupCacheKey{
+			resolver: resolverCacheKey(resolver),
+			name:     normalizeDNSName(name),
+			typeID:   typeID,
+			class:    class,
+		}
+		var cached DNSMessage
+		var ok bool
+		cached, cacheGen, ok = provider.lookupCache.getWithGeneration(cacheKey, options.OmitRaw)
+		if err := ctx.Err(); err != nil {
+			return dnsErrorMessage(name, typeID, class, resolver, err)
+		}
+		if ok {
+			return cached
+		}
+	}
 	query := new(mdns.Msg)
 	query.SetQuestion(mdns.Fqdn(name), typeID)
 	query.Question[0].Qclass = class
@@ -864,17 +1717,12 @@ func (provider *nativeDNSProvider) exchange(ctx context.Context, name string, ty
 	query.CheckingDisabled = options.CheckingDisabled
 	applyEDNS(query, options.EDNS)
 	started := time.Now()
-	if provider.exchangeSlots != nil {
-		select {
-		case provider.exchangeSlots <- struct{}{}:
-			defer func() { <-provider.exchangeSlots }()
-		case <-ctx.Done():
-			return DNSMessage{Name: normalizeDNSName(name), Type: dnsTypeName(typeID), Class: dnsClassName(class), Resolver: resolver.original, Transport: resolver.transport, Server: resolver.address, DNSSEC: "indeterminate", Error: ctx.Err().Error()}
-		}
-	}
-	response, raw, err := provider.exchangeMessage(ctx, query, resolver)
+	response, raw, actualTransport, err := provider.runExchangeSlot(ctx, provider.exchangeSlots, query, resolver, !options.OmitRaw)
 	duration := time.Since(started)
-	message := DNSMessage{Name: normalizeDNSName(name), Type: dnsTypeName(typeID), Class: dnsClassName(class), Resolver: resolver.original, Transport: resolver.transport, Server: resolver.address, Duration: duration}
+	if actualTransport == "" {
+		actualTransport = resolver.transport
+	}
+	message := DNSMessage{Name: normalizeDNSName(name), Type: dnsTypeName(typeID), Class: dnsClassName(class), Resolver: resolver.original, Transport: actualTransport, Server: resolver.address, Duration: duration}
 	if err != nil {
 		message.Error = err.Error()
 		message.DNSSEC = "indeterminate"
@@ -888,31 +1736,61 @@ func (provider *nativeDNSProvider) exchange(ctx context.Context, name string, ty
 	message.Authority = recordsFromRR(response.Ns)
 	message.Additional = recordsFromRR(response.Extra)
 	message.ExtendedErrors = extendedDNSErrors(response)
-	message.DNSSEC = dnsSecurityState(response)
+	message.DNSSEC = dnsSecurityState(response, options.EDNS.DNSSEC)
 	if options.EDNS.DNSSEC && query.RecursionDesired && class == mdns.ClassINET {
 		state, detail := provider.validateDNSSEC(ctx, query.Question[0], response, resolver, options)
+		if err := ctx.Err(); err != nil {
+			errMsg := dnsErrorMessage(name, typeID, class, resolver, err)
+			errMsg.Transport = actualTransport
+			errMsg.Duration = duration
+			return errMsg
+		}
 		message.DNSSEC = state
 		if state == "bogus" || state == "indeterminate" {
 			message.ExtendedErrors = append(message.ExtendedErrors, detail)
 		}
 	}
-	message.Raw = raw
+	if !options.OmitRaw {
+		message.Raw = raw
+	}
+	if cacheable {
+		provider.lookupCache.putForGeneration(cacheKey, message, options.OmitRaw, cacheGen)
+	}
 	return message
 }
 
+// Limit only the wire exchange. Validation may need several more exchanges
+// and must never wait for another slot while holding one.
+func (provider *nativeDNSProvider) runExchangeSlot(ctx context.Context, slots chan struct{}, query *mdns.Msg, resolver resolverSpec, wantRaw bool) (*mdns.Msg, []byte, string, error) {
+	if slots != nil {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-ctx.Done():
+			return nil, nil, resolver.transport, ctx.Err()
+		}
+	}
+	return provider.exchangeMessageTransport(ctx, query, resolver, wantRaw)
+}
+
 func (provider *nativeDNSProvider) exchangeMessage(ctx context.Context, query *mdns.Msg, resolver resolverSpec) (*mdns.Msg, []byte, error) {
+	response, raw, _, err := provider.exchangeMessageTransport(ctx, query, resolver, true)
+	return response, raw, err
+}
+
+func (provider *nativeDNSProvider) exchangeMessageTransport(ctx context.Context, query *mdns.Msg, resolver resolverSpec, wantRaw bool) (*mdns.Msg, []byte, string, error) {
 	if resolver.transport == "doq" {
 		query = query.Copy()
 		query.Id = 0
 	}
-	response, raw, err := provider.exchangeWire(ctx, query, resolver)
+	response, raw, actualTransport, err := provider.exchangeWire(ctx, query, resolver, wantRaw)
 	if err == nil {
 		err = validateDNSReply(query, response)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, actualTransport, err
 	}
-	return response, raw, nil
+	return response, raw, actualTransport, nil
 }
 
 func validateDNSReply(query, response *mdns.Msg) error {
@@ -926,50 +1804,158 @@ func validateDNSReply(query, response *mdns.Msg) error {
 	return nil
 }
 
-func (provider *nativeDNSProvider) exchangeWire(ctx context.Context, query *mdns.Msg, resolver resolverSpec) (*mdns.Msg, []byte, error) {
+func (provider *nativeDNSProvider) exchangeWire(ctx context.Context, query *mdns.Msg, resolver resolverSpec, wantRaw bool) (*mdns.Msg, []byte, string, error) {
 	if provider.exchangeFunc != nil {
-		return provider.exchangeFunc(ctx, query, resolver)
+		response, raw, err := provider.exchangeFunc(ctx, query, resolver)
+		return response, raw, resolver.transport, err
 	}
 	switch resolver.transport {
-	case "udp", "tcp", "tls":
-		network := resolver.transport
-		client := &mdns.Client{Net: network, Timeout: dnsExchangeTimeout(ctx)}
-		if network == "tls" {
-			client.Net = "tcp-tls"
-			client.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: resolver.serverName}
-		}
-		response, _, err := client.ExchangeContext(ctx, query, resolver.address)
-		if err == nil && response != nil && response.Truncated && network == "udp" {
-			if err := validateDNSReply(query, response); err != nil {
-				return nil, nil, err
-			}
-			client.Net = "tcp"
-			response, _, err = client.ExchangeContext(ctx, query, resolver.address)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		raw, _ := response.Pack()
-		return response, raw, nil
+	case "udp":
+		return provider.exchangeUDP(ctx, query, resolver, wantRaw)
+	case "tcp", "tls":
+		response, raw, err := provider.exchangePooledStream(ctx, query, resolver.transport, resolver.address, resolver.serverName, wantRaw)
+		return response, raw, resolver.transport, err
 	case "https", "http", "doh":
-		return exchangeDoH(ctx, query, resolver.url, provider.httpClient)
+		response, raw, err := exchangeDoH(ctx, query, resolver.url, provider.httpClient)
+		return response, raw, resolver.transport, err
 	case "h3":
 		transport := provider.h3Transport(resolver)
+		if transport == nil {
+			return nil, nil, resolver.transport, net.ErrClosed
+		}
 		client := &http.Client{Transport: transport, Timeout: dnsExchangeTimeout(ctx)}
-		return exchangeDoH(ctx, query, resolver.url, client)
+		response, raw, err := exchangeDoH(ctx, query, resolver.url, client)
+		return response, raw, resolver.transport, err
 	case "doq":
-		return provider.exchangeDoQ(ctx, query, resolver)
+		response, raw, err := provider.exchangeDoQ(ctx, query, resolver)
+		return response, raw, resolver.transport, err
 	case "dnscrypt":
-		return provider.exchangeDNSCrypt(ctx, query, resolver)
+		response, raw, err := provider.exchangeDNSCrypt(ctx, query, resolver, wantRaw)
+		return response, raw, resolver.transport, err
 	default:
-		return nil, nil, fmt.Errorf("unsupported transport %s", resolver.transport)
+		return nil, nil, resolver.transport, fmt.Errorf("unsupported transport %s", resolver.transport)
 	}
+}
+
+func (provider *nativeDNSProvider) exchangeUDP(ctx context.Context, query *mdns.Msg, resolver resolverSpec, wantRaw bool) (*mdns.Msg, []byte, string, error) {
+	timeout := dnsExchangeTimeout(ctx)
+	if timeout <= 0 {
+		return nil, nil, "udp", context.DeadlineExceeded
+	}
+	client := &mdns.Client{Net: "udp", Timeout: timeout}
+	response, _, err := client.ExchangeContext(ctx, query, resolver.address)
+	if err != nil {
+		return nil, nil, "udp", err
+	}
+	if response != nil && response.Truncated {
+		if err := validateDNSReply(query, response); err != nil {
+			return nil, nil, "udp", err
+		}
+		tcpResponse, tcpRaw, tcpErr := provider.exchangePooledStream(ctx, query, "tcp", resolver.address, resolver.serverName, wantRaw)
+		return tcpResponse, tcpRaw, "tcp", tcpErr
+	}
+	return response, packDNSMessageIfWanted(response, wantRaw), "udp", nil
+}
+
+func isZoneTransferQuery(query *mdns.Msg) bool {
+	if query == nil {
+		return false
+	}
+	for _, question := range query.Question {
+		if question.Qtype == mdns.TypeAXFR || question.Qtype == mdns.TypeIXFR {
+			return true
+		}
+	}
+	return false
+}
+
+func (provider *nativeDNSProvider) exchangePooledStream(ctx context.Context, query *mdns.Msg, network, address, serverName string, wantRaw bool) (*mdns.Msg, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	timeout := dnsExchangeTimeout(ctx)
+	if timeout <= 0 {
+		return nil, nil, context.DeadlineExceeded
+	}
+	client := &mdns.Client{Net: "tcp", Timeout: timeout}
+	if network == "tls" {
+		client.Net = "tcp-tls"
+		if provider.tlsConfigFunc != nil {
+			client.TLSConfig = provider.tlsConfigFunc(serverName)
+		} else {
+			client.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: serverName}
+		}
+	}
+	poolable := !isZoneTransferQuery(query)
+	key := network + "|" + address + "|" + serverName
+	if poolable {
+		if conn := provider.connPool.get(key, time.Now()); conn != nil {
+			response, _, err := client.ExchangeWithConnContext(ctx, query, conn)
+			if err == nil {
+				if valErr := validateDNSReply(query, response); valErr != nil {
+					_ = conn.Close()
+					return nil, nil, valErr
+				}
+				provider.connPool.put(key, conn, time.Now())
+				return response, packDNSMessageIfWanted(response, wantRaw), nil
+			}
+			_ = conn.Close()
+			if ctx.Err() != nil || !isStalePoolConnError(err) {
+				return nil, nil, err
+			}
+		}
+	}
+	conn, err := client.DialContext(ctx, address)
+	if err != nil {
+		return nil, nil, err
+	}
+	response, _, err := client.ExchangeWithConnContext(ctx, query, conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	if valErr := validateDNSReply(query, response); valErr != nil {
+		_ = conn.Close()
+		return nil, nil, valErr
+	}
+	if poolable {
+		provider.connPool.put(key, conn, time.Now())
+	} else {
+		_ = conn.Close()
+	}
+	return response, packDNSMessageIfWanted(response, wantRaw), nil
+}
+
+func isStalePoolConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
+
+func packDNSMessageIfWanted(message *mdns.Msg, wantRaw bool) []byte {
+	if !wantRaw || message == nil {
+		return nil
+	}
+	raw, _ := message.Pack()
+	return raw
 }
 
 func (provider *nativeDNSProvider) h3Transport(resolver resolverSpec) *http3.Transport {
 	key := resolver.serverName + "|" + resolver.url
 	provider.transportMu.Lock()
 	defer provider.transportMu.Unlock()
+	if provider.closed {
+		return nil
+	}
 	if transport := provider.h3Transports[key]; transport != nil {
 		return transport
 	}
@@ -1033,31 +2019,112 @@ func (provider *nativeDNSProvider) exchangeDoQ(ctx context.Context, query *mdns.
 }
 
 func (provider *nativeDNSProvider) doqConnection(ctx context.Context, resolver resolverSpec) (*quic.Conn, error) {
-	key := resolver.address + "|" + resolver.serverName
-	provider.transportMu.Lock()
-	connection := provider.doqConnections[key]
-	if connection != nil && connection.Context().Err() != nil {
-		delete(provider.doqConnections, key)
-		connection = nil
-	}
-	provider.transportMu.Unlock()
-	if connection != nil {
-		return connection, nil
-	}
-	timeout := dnsExchangeTimeout(ctx)
-	created, err := quic.DialAddr(ctx, resolver.address, &tls.Config{MinVersion: tls.VersionTLS13, ServerName: resolver.serverName, NextProtos: []string{"doq"}}, &quic.Config{HandshakeIdleTimeout: timeout, MaxIdleTimeout: 30 * time.Second, KeepAlivePeriod: 15 * time.Second})
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	key := resolver.address + "|" + resolver.serverName
 	provider.transportMu.Lock()
-	if existing := provider.doqConnections[key]; existing != nil && existing.Context().Err() == nil {
+	if provider.closed {
 		provider.transportMu.Unlock()
-		_ = created.CloseWithError(0, "duplicate pooled connection")
-		return existing, nil
+		return nil, net.ErrClosed
 	}
-	provider.doqConnections[key] = created
+	connection := provider.doqConnections[key]
+	if connection != nil && connection.Context().Err() == nil {
+		provider.transportMu.Unlock()
+		return connection, nil
+	}
+	if connection != nil {
+		delete(provider.doqConnections, key)
+	}
+	call := provider.doqDials[key]
+	if call != nil {
+		call.waiters++
+		provider.transportMu.Unlock()
+	} else {
+		timeout := dnsQueryTimeout
+		if provider.doqDials == nil {
+			provider.doqDials = make(map[string]*doqDialCall)
+		}
+		dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		call = &doqDialCall{done: make(chan struct{}), waiters: 1, cancel: cancel}
+		provider.doqDials[key] = call
+		provider.transportMu.Unlock()
+		go func() {
+			defer cancel()
+			tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: resolver.serverName, NextProtos: []string{"doq"}}
+			if provider.doqTLSConfigFunc != nil {
+				tlsConfig = provider.doqTLSConfigFunc(resolver.serverName)
+			}
+			created, err := provider.dialDoQ(dialCtx, resolver.address, tlsConfig, &quic.Config{HandshakeIdleTimeout: timeout, MaxIdleTimeout: 30 * time.Second, KeepAlivePeriod: 15 * time.Second})
+			provider.finishDoQDial(key, call, created, err)
+		}()
+	}
+	select {
+	case <-call.done:
+		return call.conn, call.err
+	case <-ctx.Done():
+		provider.leaveDoQDial(key, call)
+		return nil, ctx.Err()
+	}
+}
+
+func (provider *nativeDNSProvider) finishDoQDial(key string, call *doqDialCall, created *quic.Conn, err error) {
+	var toClose *quic.Conn
+	var closeReason string
+	provider.transportMu.Lock()
+	if err == nil {
+		switch {
+		case provider.closed:
+			toClose, closeReason = created, "engine closed"
+			created, err = nil, net.ErrClosed
+		case provider.doqDials[key] != call || call.waiters <= 0:
+			toClose, closeReason = created, "dial canceled"
+			created, err = nil, context.Canceled
+		default:
+			if existing := provider.doqConnections[key]; existing != nil && existing.Context().Err() == nil {
+				toClose, closeReason = created, "duplicate pooled connection"
+				created = existing
+			} else {
+				if provider.doqConnections == nil {
+					provider.doqConnections = make(map[string]*quic.Conn)
+				}
+				provider.doqConnections[key] = created
+			}
+		}
+	}
+	if provider.doqDials[key] == call {
+		delete(provider.doqDials, key)
+	}
 	provider.transportMu.Unlock()
-	return created, nil
+	if toClose != nil {
+		_ = toClose.CloseWithError(0, closeReason)
+	}
+	call.conn = created
+	call.err = err
+	close(call.done)
+}
+
+func (provider *nativeDNSProvider) dialDoQ(ctx context.Context, address string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+	if provider.doqDialFunc != nil {
+		return provider.doqDialFunc(ctx, address, tlsConfig, quicConfig)
+	}
+	return quic.DialAddr(ctx, address, tlsConfig, quicConfig)
+}
+
+func (provider *nativeDNSProvider) leaveDoQDial(key string, call *doqDialCall) {
+	provider.transportMu.Lock()
+	call.waiters--
+	var cancel context.CancelFunc
+	if call.waiters == 0 {
+		cancel = call.cancel
+		if provider.doqDials[key] == call {
+			delete(provider.doqDials, key)
+		}
+	}
+	provider.transportMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (provider *nativeDNSProvider) discardDoQConnection(resolver resolverSpec, connection *quic.Conn) {
@@ -1128,7 +2195,7 @@ func exchangeDoQStream(ctx context.Context, query *mdns.Msg, connection *quic.Co
 	return response, raw, nil
 }
 
-func (provider *nativeDNSProvider) exchangeDNSCrypt(ctx context.Context, query *mdns.Msg, resolver resolverSpec) (*mdns.Msg, []byte, error) {
+func (provider *nativeDNSProvider) exchangeDNSCrypt(ctx context.Context, query *mdns.Msg, resolver resolverSpec, wantRaw bool) (*mdns.Msg, []byte, error) {
 	timeout := dnsExchangeTimeout(ctx)
 	if timeout <= 0 {
 		return nil, nil, context.DeadlineExceeded
@@ -1155,6 +2222,9 @@ func (provider *nativeDNSProvider) exchangeDNSCrypt(ctx context.Context, query *
 		if value.err != nil {
 			return nil, nil, value.err
 		}
+		if !wantRaw {
+			return value.response, nil, nil
+		}
 		raw, err := value.response.Pack()
 		return value.response, raw, err
 	}
@@ -1162,6 +2232,10 @@ func (provider *nativeDNSProvider) exchangeDNSCrypt(ctx context.Context, query *
 
 func (provider *nativeDNSProvider) dnscryptResolverInfo(client *dnscrypt.Client, stamp string) (*dnscrypt.ResolverInfo, error) {
 	provider.transportMu.Lock()
+	if provider.closed {
+		provider.transportMu.Unlock()
+		return nil, net.ErrClosed
+	}
 	info := provider.dnscryptInfo[stamp]
 	provider.transportMu.Unlock()
 	if validDNSCryptInfo(info) {
@@ -1172,12 +2246,14 @@ func (provider *nativeDNSProvider) dnscryptResolverInfo(client *dnscrypt.Client,
 		return nil, err
 	}
 	provider.transportMu.Lock()
+	defer provider.transportMu.Unlock()
+	if provider.closed {
+		return nil, net.ErrClosed
+	}
 	if existing := provider.dnscryptInfo[stamp]; validDNSCryptInfo(existing) {
-		provider.transportMu.Unlock()
 		return existing, nil
 	}
 	provider.dnscryptInfo[stamp] = created
-	provider.transportMu.Unlock()
 	return created, nil
 }
 
@@ -1254,74 +2330,29 @@ func extendedDNSErrors(message *mdns.Msg) []string {
 	return result
 }
 
-func dnsSecurityState(message *mdns.Msg) string {
-	if message.AuthenticatedData {
-		return "indeterminate"
-	}
-	hasSignatures := false
-	for _, section := range [][]mdns.RR{message.Answer, message.Ns} {
-		for _, record := range section {
-			if record.Header().Rrtype == mdns.TypeRRSIG {
-				hasSignatures = true
-			}
+func dnsSecurityState(message *mdns.Msg, requested ...bool) string {
+	if len(requested) == 0 && message != nil {
+		if opt := message.IsEdns0(); opt != nil && opt.Do() {
+			return "indeterminate"
 		}
 	}
-	if hasSignatures {
+	if len(requested) > 0 && requested[0] {
 		return "indeterminate"
 	}
-	return "insecure"
+	return "unvalidated"
 }
 
 func compareDNSMessages(messages []DNSMessage) []DNSDifference {
-	type comparisonGroup struct {
-		messages []DNSMessage
-	}
-	groups := make(map[string]*comparisonGroup)
-	var order []string
-	for _, message := range messages {
-		key := strings.ToLower(strings.TrimSuffix(message.Name, ".")) + "\x00" + strings.ToUpper(message.Type) + "\x00" + strings.ToUpper(message.Class)
-		group := groups[key]
-		if group == nil {
-			group = &comparisonGroup{}
-			groups[key] = group
-			order = append(order, key)
-		}
-		group.messages = append(group.messages, message)
-	}
-	var differences []DNSDifference
-	for _, key := range order {
-		group := groups[key]
-		var baseline []string
-		for _, message := range group.messages {
-			if message.Error == "" {
-				baseline = normalizedAnswerSet(message)
-				break
-			}
-		}
-		for _, message := range group.messages {
-			difference := DNSDifference{Resolver: message.Resolver, Name: message.Name, Type: message.Type, Class: message.Class}
-			if message.Error != "" {
-				difference.Missing = append([]string(nil), baseline...)
-				difference.Extra = []string{"ERROR: " + message.Error}
-				differences = append(differences, difference)
-				continue
-			}
-			current := normalizedAnswerSet(message)
-			difference.Missing = stringSetDifference(baseline, current)
-			difference.Extra = stringSetDifference(current, baseline)
-			if len(difference.Missing) > 0 || len(difference.Extra) > 0 {
-				differences = append(differences, difference)
-			}
-		}
-	}
-	return differences
+	result := DNSOperationResult{Messages: messages}
+	result.compareMessages(false)
+	return result.Differences
 }
 
 func normalizedAnswerSet(message DNSMessage) []string {
 	values := make([]string, 0, len(message.Answer)+1)
 	values = append(values, "RCODE="+message.Rcode)
 	for _, record := range message.Answer {
-		values = append(values, record.Name+" "+record.Type+" "+record.Value)
+		values = append(values, canonicalAnswer(record))
 	}
 	return uniqueStrings(values)
 }
@@ -1353,8 +2384,20 @@ func discoveryDNSOptions(options DNSOptions) DNSOptions {
 func (provider *nativeDNSProvider) discoverAuthorities(ctx context.Context, name string, options DNSOptions, enclosing bool) ([]resolverSpec, error) {
 	queryOptions := discoveryDNSOptions(options)
 	queryOptions.Types = []string{"NS"}
+	queryOptions.OmitRaw = true
+	_, _, resolvers, _, err := normalizeDNSOperation(queryOptions)
+	if err != nil {
+		return nil, lookupError(ErrorInvalidInput, err.Error(), nil)
+	}
+	return provider.discoverAuthoritiesWithResolvers(ctx, name, options, resolvers, enclosing)
+}
+
+func (provider *nativeDNSProvider) discoverAuthoritiesWithResolvers(ctx context.Context, name string, options DNSOptions, resolvers []resolverSpec, enclosing bool) ([]resolverSpec, error) {
+	queryOptions := discoveryDNSOptions(options)
+	queryOptions.Types = []string{"NS"}
+	queryOptions.OmitRaw = true
 	for zone := mdns.Fqdn(name); ; zone = parentDNSZone(zone) {
-		result, err := provider.Query(ctx, zone, queryOptions)
+		result, err := provider.queryPrepared(ctx, zone, []uint16{mdns.TypeNS}, mdns.ClassINET, resolvers, ResolverFirst, queryOptions)
 		if err != nil {
 			return nil, err
 		}
@@ -1370,7 +2413,7 @@ func (provider *nativeDNSProvider) discoverAuthorities(ctx context.Context, name
 			}
 		}
 		if len(nameservers) > 0 {
-			return provider.resolveNameserverAddresses(ctx, nameservers, options)
+			return provider.resolveNameserverAddressesWithResolvers(ctx, nameservers, options, resolvers)
 		}
 		if !enclosing || zone == "." {
 			return nil, lookupError(ErrorDiscovery, "no authoritative NS records for "+name, nil)
@@ -1381,18 +2424,37 @@ func (provider *nativeDNSProvider) discoverAuthorities(ctx context.Context, name
 func (provider *nativeDNSProvider) resolveNameserverAddresses(ctx context.Context, nameservers []string, options DNSOptions) ([]resolverSpec, error) {
 	queryOptions := discoveryDNSOptions(options)
 	queryOptions.Types = []string{"A", "AAAA"}
+	queryOptions.OmitRaw = true
+	_, _, resolvers, _, err := normalizeDNSOperation(queryOptions)
+	if err != nil {
+		return nil, lookupError(ErrorDiscovery, "authoritative nameservers had no permitted addresses", err)
+	}
+	return provider.resolveNameserverAddressesWithResolvers(ctx, nameservers, options, resolvers)
+}
+
+func (provider *nativeDNSProvider) resolveNameserverAddressesWithResolvers(ctx context.Context, nameservers []string, options DNSOptions, resolvers []resolverSpec) ([]resolverSpec, error) {
+	queryOptions := discoveryDNSOptions(options)
+	queryOptions.Types = []string{"A", "AAAA"}
+	queryOptions.OmitRaw = true
+	uniqueNS := uniqueDNSNames(nameservers)
+	perNS := make([][]DNSMessage, len(uniqueNS))
+	var group sync.WaitGroup
+	for index, ns := range uniqueNS {
+		group.Add(1)
+		go func(index int, ns string) {
+			defer group.Done()
+			perNS[index] = provider.queryTypesCached(ctx, ns, []uint16{mdns.TypeA, mdns.TypeAAAA}, mdns.ClassINET, resolvers, ResolverFirst, queryOptions, true)
+		}(index, ns)
+	}
+	group.Wait()
 	var specs []resolverSpec
 	seen := make(map[string]bool)
-	for _, ns := range uniqueDNSNames(nameservers) {
+	for index, ns := range uniqueNS {
 		if options.Transfer.TLS {
 			// Two names sharing one IP may authenticate with different certificates.
 			clear(seen)
 		}
-		result, _ := provider.Query(ctx, ns, queryOptions)
-		if result == nil {
-			continue
-		}
-		for _, message := range result.Messages {
+		for _, message := range perNS[index] {
 			if !usableDNSMessage(message, false) {
 				continue
 			}
@@ -1407,6 +2469,9 @@ func (provider *nativeDNSProvider) resolveNameserverAddresses(ctx context.Contex
 		}
 	}
 	if len(specs) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, lookupError(ErrorDiscovery, "authoritative nameservers had no permitted addresses", nil)
 	}
 	return specs, nil
@@ -1518,4 +2583,7 @@ var rootServerAddresses = []string{
 	"198.41.0.4:53", "170.247.170.2:53", "192.33.4.12:53", "199.7.91.13:53",
 	"192.203.230.10:53", "192.5.5.241:53", "192.112.36.4:53", "198.97.190.53:53",
 	"192.36.148.17:53", "192.58.128.30:53", "193.0.14.129:53", "199.7.83.42:53", "202.12.27.33:53",
+	"[2001:503:ba3e::2:30]:53", "[2801:1b8:10::b]:53", "[2001:500:2::c]:53", "[2001:500:2d::d]:53",
+	"[2001:500:a8::e]:53", "[2001:500:2f::f]:53", "[2001:500:12::d0d]:53", "[2001:500:1::53]:53",
+	"[2001:7fe::53]:53", "[2001:503:c27::2:30]:53", "[2001:7fd::1]:53", "[2001:500:9f::42]:53", "[2001:dc3::35]:53",
 }

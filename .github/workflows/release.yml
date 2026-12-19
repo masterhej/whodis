@@ -7,7 +7,7 @@ on:
       version:
         description: Version identity used by non-publishing preflight packages
         required: true
-        default: 2.5.7
+        default: 2.6.0
       publish:
         description: Publish verified assets to GitHub Releases (requires a pushed v-tag)
         required: true
@@ -321,7 +321,7 @@ jobs:
           channel=latest
           case "$version" in *-*) channel="v$version" ;; esac
           python3 scripts/check-appimage-update.py "$image" --expected-channel \
-            "gh-releases-zsync|Alex9001|whodis|$channel|whodis-gui-*-x86_64.AppImage.zsync"
+            "gh-releases-zsync|masterhej|whodis|$channel|whodis-gui-*-x86_64.AppImage.zsync"
           xvfb-run -a python3 scripts/check-linux-appimage.py "$image" \
             --evidence build/linux-evidence
       - if: always()

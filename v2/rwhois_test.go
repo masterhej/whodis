@@ -108,3 +108,57 @@ func TestRWHOISRouteRequiresExplicitAuthority(t *testing.T) {
 		t.Fatalf("route = %#v", route)
 	}
 }
+
+func TestChooseRWHOISRecordVerifiesDomainAndASNIdentity(t *testing.T) {
+	domainRecords := parseRWHOIS(`contact:ID:TECH-1
+contact:Name:example.test
+
+domain:Domain-Name:other.test
+domain:Registrar:Other Registrar
+
+domain:Domain-Name:EXAMPLE.TEST.
+domain:Registrar:Example Registrar
+`).Records
+	selectedDomain := chooseRWHOISRecord(Target{Kind: KindDomain, Canonical: "example.test"}, domainRecords)
+	if selectedDomain == nil || firstRWHOIS(*selectedDomain, "registrar") != "Example Registrar" {
+		t.Fatalf("selected domain = %#v, want Example Registrar", selectedDomain)
+	}
+
+	unrelatedDomain := parseRWHOIS("contact:ID:TECH-1\ncontact:Name:example.test\n\ndomain:Domain-Name:other.test\n").Records
+	if got := chooseRWHOISRecord(Target{Kind: KindDomain, Canonical: "example.test"}, unrelatedDomain); got != nil {
+		t.Fatalf("unrelated domain record matched: %#v", got)
+	}
+	contactOnly := parseRWHOIS("contact:ID:TECH-1\ncontact:Name:Example Contact\n").Records
+	if got := chooseRWHOISRecord(Target{Kind: KindDomain, Canonical: "example.test"}, contactOnly); got != nil {
+		t.Fatalf("contact-only response matched domain target: %#v", got)
+	}
+
+	asnRecords := parseRWHOIS(`contact:ID:TECH-1
+
+asn:ASN:AS64512
+asn:AS-Name:OTHER
+
+autnum:Aut-Num:AS15169
+autnum:AS-Name:GOOGLE
+`).Records
+	selectedASN := chooseRWHOISRecord(Target{Kind: KindASN, Canonical: "15169"}, asnRecords)
+	if selectedASN == nil || firstRWHOIS(*selectedASN, "asname") != "GOOGLE" {
+		t.Fatalf("selected ASN = %#v, want GOOGLE", selectedASN)
+	}
+
+	rangeASN := parseRWHOIS("asn:Number:64500-64510\nasn:AS-Name:RANGE-NET\n").Records
+	if got := chooseRWHOISRecord(Target{Kind: KindASN, Canonical: "64505"}, rangeASN); got == nil || firstRWHOIS(*got, "asname") != "RANGE-NET" {
+		t.Fatalf("in-range ASN = %#v, want RANGE-NET", got)
+	}
+	if got := chooseRWHOISRecord(Target{Kind: KindASN, Canonical: "64511"}, rangeASN); got != nil {
+		t.Fatalf("out-of-range ASN matched: %#v", got)
+	}
+
+	unrelatedASN := parseRWHOIS("contact:ID:TECH-1\n\nasn:ASN:AS64512\n").Records
+	if got := chooseRWHOISRecord(Target{Kind: KindASN, Canonical: "15169"}, unrelatedASN); got != nil {
+		t.Fatalf("unrelated ASN record matched: %#v", got)
+	}
+	if got := chooseRWHOISRecord(Target{Kind: KindASN, Canonical: "15169"}, contactOnly); got != nil {
+		t.Fatalf("contact-only response matched ASN target: %#v", got)
+	}
+}

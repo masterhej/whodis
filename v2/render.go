@@ -128,8 +128,18 @@ func renderPlain(result LookupResult) string {
 	line("Unicode name", object.UnicodeName)
 	line("Handle", object.Handle)
 	line("Registrar", object.Registrar)
+	line("Registrar IANA ID", object.RegistrarIANAID)
 	line("Registry", object.Registry)
 	line("DNSSEC", object.DNSSEC)
+	if object.SecureDNS != nil {
+		line("RDAP secure DNS", rdapSecureDNSSummary(object.SecureDNS))
+	}
+	if len(object.Redactions) > 0 {
+		line("Redactions", redactionSummary(object.Redactions))
+	}
+	for _, link := range object.ParentLinks {
+		line("Parent link", link)
+	}
 	line("Network", object.NetworkType)
 	line("Range start", object.StartAddress)
 	line("Range end", object.EndAddress)
@@ -157,9 +167,8 @@ func renderPlain(result LookupResult) string {
 	for _, event := range consolidateEvents(object.Events) {
 		line("Event "+event.label, event.value)
 	}
-	for _, entity := range object.Entities {
-		value := firstNonEmpty(entity.Name, entity.Organization, entity.Email, entity.Phone)
-		line("Contact "+strings.Join(entity.Roles, "/"), value)
+	for _, entity := range flattenEntities(object.Entities) {
+		line("Contact "+strings.Join(entity.Roles, "/"), entityDisplayValue(entity))
 	}
 	if len(object.Notices) > 0 {
 		for _, notice := range object.Notices {
@@ -195,6 +204,12 @@ func renderMarkdown(result LookupResult) string {
 			fmt.Fprintf(&builder, "- `%s`\n", safeText(ns))
 		}
 	}
+	if contacts := flattenEntities(result.Object.Entities); len(contacts) > 0 {
+		builder.WriteString("\n## Contacts\n\n| Role | Name | Organization | Email | Phone |\n| --- | --- | --- | --- | --- |\n")
+		for _, entity := range contacts {
+			fmt.Fprintf(&builder, "| %s | %s | %s | %s | %s |\n", markdownCell(strings.Join(entity.Roles, ", ")), markdownCell(entity.Name), markdownCell(entity.Organization), markdownCell(entity.Email), markdownCell(entity.Phone))
+		}
+	}
 	if result.DNS != nil {
 		builder.WriteString("\n## DNS records\n\n")
 		fmt.Fprintf(&builder, "Method: `%s`  \\nComplete zone transfer: `%t`\n", markdownCell(result.DNS.Method), result.DNS.Complete)
@@ -212,6 +227,74 @@ func renderMarkdown(result LookupResult) string {
 		}
 	}
 	return builder.String()
+}
+
+// flattenEntities preserves nested RDAP entity roles for presentation. Nested
+// abuse contacts commonly carry the only usable email or phone value in an
+// RDAP response; when they omit roles they inherit the enclosing entity's
+// roles rather than inventing a new relationship.
+func flattenEntities(entities []Entity) []Entity {
+	result := make([]Entity, 0, len(entities))
+	var walk func(values []Entity, inherited []string)
+	walk = func(values []Entity, inherited []string) {
+		for _, entity := range values {
+			nested := entity.Entities
+			roles := uniqueFold(entity.Roles)
+			if len(roles) == 0 {
+				roles = uniqueFold(inherited)
+			}
+			entity.Entities = nil
+			entity.Roles = roles
+			result = append(result, entity)
+			walk(nested, roles)
+		}
+	}
+	walk(entities, nil)
+	return result
+}
+
+func entityDisplayValue(entity Entity) string {
+	return strings.Join(uniqueFold(nonEmpty(entity.Name, entity.Organization, entity.Email, entity.Phone)), " · ")
+}
+
+func rdapSecureDNSSummary(secureDNS *RDAPSecureDNS) string {
+	if secureDNS == nil {
+		return ""
+	}
+	parts := make([]string, 0, 4)
+	if secureDNS.ZoneSigned != nil {
+		parts = append(parts, "zone signed "+strconv.FormatBool(*secureDNS.ZoneSigned))
+	}
+	if secureDNS.DelegationSigned != nil {
+		parts = append(parts, "delegation signed "+strconv.FormatBool(*secureDNS.DelegationSigned))
+	}
+	if len(secureDNS.DSData) > 0 {
+		keyTags := make([]string, 0, len(secureDNS.DSData))
+		for _, record := range secureDNS.DSData {
+			keyTags = append(keyTags, strconv.Itoa(record.KeyTag))
+		}
+		parts = append(parts, fmt.Sprintf("DS %d records · key tags %s", len(secureDNS.DSData), strings.Join(keyTags, ", ")))
+	}
+	if len(secureDNS.KeyData) > 0 {
+		parts = append(parts, fmt.Sprintf("DNSKEY %d records", len(secureDNS.KeyData)))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func redactionSummary(redactions []Redaction) string {
+	if len(redactions) == 0 {
+		return ""
+	}
+	items := make([]string, 0, len(redactions))
+	for _, redaction := range redactions {
+		name := firstNonEmpty(redaction.Name, redaction.PrePath, redaction.PostPath, "field")
+		qualifiers := uniqueFold(nonEmpty(redaction.Reason, redaction.Method))
+		if len(qualifiers) > 0 {
+			name += " (" + strings.Join(qualifiers, ", ") + ")"
+		}
+		items = appendUniqueFold(items, name)
+	}
+	return fmt.Sprintf("%d redactions: %s", len(redactions), strings.Join(items, "; "))
 }
 
 func displayNameservers(result LookupResult) []string {
@@ -245,8 +328,8 @@ func basicRows(result LookupResult) [][2]string {
 	}
 	rows = append(rows,
 		[2]string{"name", object.Name}, [2]string{"unicode name", object.UnicodeName}, [2]string{"handle", object.Handle},
-		[2]string{"registrar", object.Registrar}, [2]string{"registry", object.Registry}, [2]string{"status", strings.Join(object.Status, ", ")},
-		[2]string{"dnssec", object.DNSSEC}, [2]string{"network", object.NetworkType}, [2]string{"range", joinRange(object.StartAddress, object.EndAddress)},
+		[2]string{"registrar", object.Registrar}, [2]string{"Registrar IANA ID", object.RegistrarIANAID}, [2]string{"registry", object.Registry}, [2]string{"status", strings.Join(object.Status, ", ")},
+		[2]string{"dnssec", object.DNSSEC}, [2]string{"RDAP secure DNS", rdapSecureDNSSummary(object.SecureDNS)}, [2]string{"Redactions", redactionSummary(object.Redactions)}, [2]string{"Parent links", strings.Join(object.ParentLinks, "; ")}, [2]string{"network", object.NetworkType}, [2]string{"range", joinRange(object.StartAddress, object.EndAddress)},
 		[2]string{"cidr", strings.Join(object.CIDR, ", ")}, [2]string{"country", object.Country}, [2]string{"asn", object.ASN},
 		[2]string{"asn name", object.ASNName}, [2]string{"asn type", object.ASNType},
 	)

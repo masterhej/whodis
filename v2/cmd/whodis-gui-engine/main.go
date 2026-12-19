@@ -16,6 +16,9 @@ func main() {
 	engine := whodis.NewEngine(whodis.EngineOptions{})
 	defer engine.Close()
 	server := guiapi.NewServerWithEngine(resolvedVersion(), engine, os.Stdin, os.Stdout, os.Stderr)
+	server.SetEngineFactory(func(policy whodis.NetworkPolicy) *whodis.Engine {
+		return whodis.NewEngine(whodis.EngineOptions{NetworkPolicy: policy})
+	})
 	if err := server.Serve(); err != nil {
 		fmt.Fprintln(os.Stderr, "whodis-gui-engine:", err)
 		os.Exit(1)

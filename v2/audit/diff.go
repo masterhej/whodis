@@ -135,8 +135,14 @@ func flattenBatch(snapshot Snapshot, options DiffOptions) (map[string][]string, 
 	values := make(map[string][]string)
 	var warnings []string
 	uncertain := make(map[string]bool)
+	seen := make(map[string]int, len(snapshot.Batch.Reports))
 	for _, report := range snapshot.Batch.Reports {
-		key := escapePath(report.Subject.Canonical) + "/" + escapePath(string(report.Operation))
+		baseKey := escapePath(report.Subject.Canonical) + "/" + escapePath(string(report.Operation))
+		seen[baseKey]++
+		key := baseKey
+		if seen[baseKey] > 1 {
+			key = baseKey + "#" + strconv.Itoa(seen[baseKey])
+		}
 		blocked := map[string]bool{}
 		for _, operationError := range report.Errors {
 			warnings = append(warnings, fmt.Sprintf("%s %s was incomplete: %s", report.Subject.Canonical, operationError.Provider, operationError.Message))
@@ -189,7 +195,7 @@ func flattenValue(destination map[string][]string, path string, value any, optio
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for key := range typed {
-			if ignoredDiffKey(key, options) {
+			if ignoredDiffKey(path, key, options) {
 				continue
 			}
 			keys = append(keys, key)
@@ -200,7 +206,7 @@ func flattenValue(destination map[string][]string, path string, value any, optio
 		}
 	case []any:
 		for _, item := range typed {
-			encoded, _ := json.Marshal(normalizeJSON(item, options))
+			encoded, _ := json.Marshal(normalizeJSON(path, item, options))
 			destination[path] = append(destination[path], string(encoded))
 		}
 	case nil:
@@ -209,20 +215,20 @@ func flattenValue(destination map[string][]string, path string, value any, optio
 	}
 }
 
-func normalizeJSON(value any, options DiffOptions) any {
+func normalizeJSON(path string, value any, options DiffOptions) any {
 	switch typed := value.(type) {
 	case map[string]any:
 		result := make(map[string]any)
 		for key, item := range typed {
-			if !ignoredDiffKey(key, options) {
-				result[key] = normalizeJSON(item, options)
+			if !ignoredDiffKey(path, key, options) {
+				result[key] = normalizeJSON(path+"/"+escapePath(key), item, options)
 			}
 		}
 		return result
 	case []any:
 		items := make([]any, len(typed))
 		for index, item := range typed {
-			items[index] = normalizeJSON(item, options)
+			items[index] = normalizeJSON(path, item, options)
 		}
 		sort.Slice(items, func(left, right int) bool {
 			leftJSON, _ := json.Marshal(items[left])
@@ -235,10 +241,12 @@ func normalizeJSON(value any, options DiffOptions) any {
 	}
 }
 
-func ignoredDiffKey(key string, options DiffOptions) bool {
+func ignoredDiffKey(path, key string, options DiffOptions) bool {
 	switch key {
-	case "duration_ns", "id", "raw", "request_id", "observed_at", "retrieved_at":
+	case "duration_ns", "raw", "request_id", "observed_at", "retrieved_at":
 		return true
+	case "id":
+		return strings.HasSuffix(path, "/messages")
 	case "ttl":
 		return !options.IncludeTTL
 	default:

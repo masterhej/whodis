@@ -11,9 +11,12 @@
 #include <utility>
 
 namespace {
-constexpr int supportedProtocolVersion = 5;
+constexpr int minimumProtocolVersion = 5;
+constexpr int preferredProtocolVersion = 6;
 constexpr int helloTimeoutMs = 15000;
 constexpr qsizetype maximumFrameBytes = 64 * 1024 * 1024;
+constexpr int maximumAutomaticRestarts = 3;
+constexpr qint64 restartWindowMs = 60000;
 
 QString executablePath(const QString &candidate)
 {
@@ -27,6 +30,7 @@ QString executablePath(const QString &candidate)
 EngineClient::EngineClient(QObject *parent)
     : QObject(parent)
 {
+    m_restartClock.start();
     m_process.setProcessChannelMode(QProcess::SeparateChannels);
     m_helloTimer.setSingleShot(true);
     m_helloTimer.setInterval(helloTimeoutMs);
@@ -35,7 +39,7 @@ EngineClient::EngineClient(QObject *parent)
     });
     connect(&m_process, &QProcess::started, this, [this] {
         if (!m_stopping)
-            request(QStringLiteral("hello"));
+            request(QStringLiteral("hello"), {{QStringLiteral("protocol_version"), preferredProtocolVersion}});
     });
     connect(&m_process, &QProcess::readyReadStandardOutput, this, &EngineClient::readOutput);
     connect(&m_process, &QProcess::readyReadStandardError, this, &EngineClient::readError);
@@ -69,6 +73,7 @@ void EngineClient::start()
     if (m_process.state() != QProcess::NotRunning)
         return;
     m_stopping = false;
+    m_protocolVersion = 0;
     const QString engine = locateEngine();
     if (engine.isEmpty()) {
         stopEngine(tr("The private whodis-gui-engine executable could not be found."));
@@ -81,6 +86,67 @@ void EngineClient::start()
 bool EngineClient::isReady() const
 {
     return m_ready;
+}
+
+int EngineClient::protocolVersion() const
+{
+    return m_protocolVersion;
+}
+
+QString EngineClient::requestDataStatus()
+{
+    return request(QStringLiteral("data.status"));
+}
+
+QString EngineClient::requestDataRefresh(const QStringList &providers, const QJsonObject &networkPolicy)
+{
+    QJsonObject params;
+    if (!providers.isEmpty()) {
+        QJsonArray providerArray;
+        for (const QString &provider : providers)
+            providerArray.append(provider);
+        params.insert(QStringLiteral("providers"), providerArray);
+    }
+    if (!networkPolicy.isEmpty())
+        params.insert(QStringLiteral("network_policy"), networkPolicy);
+    return request(QStringLiteral("data.refresh"), params);
+}
+
+QString EngineClient::requestDataImport(const QString &path, const QString &provider)
+{
+    return request(QStringLiteral("data.import"), {{QStringLiteral("path"), path},
+                                                   {QStringLiteral("provider"), provider}});
+}
+
+QString EngineClient::requestSnapshotList()
+{
+    return request(QStringLiteral("snapshot.list"));
+}
+
+QString EngineClient::requestSnapshotSave(const QString &token, const QString &label)
+{
+    return request(QStringLiteral("snapshot.save"), {{QStringLiteral("token"), token},
+                                                     {QStringLiteral("label"), label}});
+}
+
+QString EngineClient::requestSnapshotShow(const QString &reference)
+{
+    return request(QStringLiteral("snapshot.show"), {{QStringLiteral("reference"), reference}});
+}
+
+QString EngineClient::requestSnapshotRemove(const QString &reference)
+{
+    return request(QStringLiteral("snapshot.remove"), {{QStringLiteral("reference"), reference}});
+}
+
+QString EngineClient::requestDiff(const QJsonObject &params)
+{
+    return request(QStringLiteral("diff.run"), params);
+}
+
+QString EngineClient::requestCheck(const QJsonObject &params)
+{
+    return request(QStringLiteral("check.run"), params);
 }
 
 QString EngineClient::request(const QString &method, const QJsonObject &params)
@@ -179,6 +245,22 @@ void EngineClient::readError()
         qWarning("whodis-gui-engine: %s", diagnostics.constData());
 }
 
+void EngineClient::pruneRestartHistory()
+{
+    const qint64 nowMs = m_restartClock.elapsed();
+    while (!m_restartTimestampsMs.isEmpty() && nowMs - m_restartTimestampsMs.first() >= restartWindowMs)
+        m_restartTimestampsMs.removeFirst();
+}
+
+bool EngineClient::recordAutomaticRestart()
+{
+    pruneRestartHistory();
+    if (m_restartTimestampsMs.size() >= maximumAutomaticRestarts)
+        return false;
+    m_restartTimestampsMs.append(m_restartClock.elapsed());
+    return true;
+}
+
 void EngineClient::processFinished(int exitCode, QProcess::ExitStatus status)
 {
     if (m_stopping)
@@ -186,7 +268,7 @@ void EngineClient::processFinished(int exitCode, QProcess::ExitStatus status)
     const QString message = status == QProcess::CrashExit
         ? tr("The Whodis engine crashed.")
         : tr("The Whodis engine exited with code %1.").arg(exitCode);
-    const bool restart = !std::exchange(m_restarted, true);
+    const bool restart = recordAutomaticRestart();
     const QPointer<EngineClient> guard(this);
     stopEngine(message);
     if (guard && restart)
@@ -202,8 +284,13 @@ void EngineClient::processLine(const QByteArray &line)
         return;
     }
     const QJsonValue params = message.value(QStringLiteral("params"));
-    if (message.value(QStringLiteral("method")).toString() == QStringLiteral("progress") && params.isObject()) {
+    const QString notificationMethod = message.value(QStringLiteral("method")).toString();
+    if (notificationMethod == QStringLiteral("progress") && params.isObject()) {
         emit progressReceived(params.toObject());
+        return;
+    }
+    if (notificationMethod == QStringLiteral("item") && params.isObject()) {
+        emit itemReceived(params.toObject());
         return;
     }
     const QString id = message.value(QStringLiteral("id")).toString();
@@ -224,13 +311,15 @@ void EngineClient::processLine(const QByteArray &line)
         }
         const QJsonObject hello = result.toObject();
         const int protocolVersion = hello.value(QStringLiteral("protocol_version")).toInt();
-        if (protocolVersion != supportedProtocolVersion) {
-            stopEngine(tr("GUI protocol %1 is incompatible with engine protocol %2.")
-                           .arg(supportedProtocolVersion).arg(protocolVersion));
+        if (protocolVersion < minimumProtocolVersion || protocolVersion > preferredProtocolVersion) {
+            stopEngine(tr("GUI protocols %1–%2 are incompatible with engine protocol %3.")
+                           .arg(minimumProtocolVersion).arg(preferredProtocolVersion).arg(protocolVersion));
             return;
         }
+        m_protocolVersion = protocolVersion;
         m_helloTimer.stop();
         m_ready = true;
+        pruneRestartHistory();
         m_methods.remove(id);
         emit engineReady(hello.value(QStringLiteral("engine_version")).toString(), protocolVersion,
                          hello.value(QStringLiteral("investigation_link_providers")).toArray());
@@ -251,6 +340,7 @@ void EngineClient::stopEngine(const QString &message)
         return;
     m_stopping = true;
     m_ready = false;
+    m_protocolVersion = 0;
     m_helloTimer.stop();
     const auto pending = std::exchange(m_methods, {});
     m_outputBuffer.clear();

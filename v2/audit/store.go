@@ -11,11 +11,35 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/Alex9001/whodis/v2"
 )
 
-const maxSnapshotBytes = 16 << 20
+const (
+	maxSnapshotBytes   = 16 << 20
+	indexFilename      = ".index.json"
+	indexSchemaVersion = 1
+	maxIndexBytes      = 16 << 20
+)
+
+type snapshotIndex struct {
+	Version int                           `json:"version"`
+	Entries map[string]snapshotIndexEntry `json:"entries"`
+}
+
+type snapshotIndexEntry struct {
+	Size            int64    `json:"size"`
+	ModTimeUnixNano int64    `json:"mod_time_unix_nano"`
+	Metadata        Metadata `json:"metadata"`
+}
+
+func (entry snapshotIndexEntry) matches(id string, info os.FileInfo) bool {
+	return entry.Size == info.Size() &&
+		entry.ModTimeUnixNano == info.ModTime().UnixNano() &&
+		entry.Metadata.ID == id &&
+		!entry.Metadata.CreatedAt.IsZero()
+}
 
 var snapshotIDPattern = regexp.MustCompile(`^snap_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{8}$`)
 
@@ -108,9 +132,10 @@ func (store *FileStore) Put(snapshot Snapshot) (string, error) {
 	if err := temporary.Close(); err != nil {
 		return "", err
 	}
-	if err := os.Link(temporaryPath, path); err != nil {
+	if err := publishSnapshotFile(temporaryPath, path, payload, os.Link); err != nil {
 		return "", err
 	}
+	store.upsertIndexEntry(snapshot, path)
 	return path, nil
 }
 
@@ -139,6 +164,10 @@ func (store *FileStore) Get(reference string) (Snapshot, error) {
 }
 
 func (store *FileStore) List() ([]Metadata, error) {
+	return store.list(nil)
+}
+
+func (store *FileStore) list(onParse func(id string)) ([]Metadata, error) {
 	entries, err := os.ReadDir(store.Directory)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -146,24 +175,60 @@ func (store *FileStore) List() ([]Metadata, error) {
 	if err != nil {
 		return nil, err
 	}
+	cached, indexValid := store.loadIndex()
+	dirty := !indexValid
+	nextEntries := make(map[string]snapshotIndexEntry, len(entries))
 	var items []Metadata
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".whodis.json") {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(entry.Name(), ".whodis.json") {
 			continue
 		}
-		id := strings.TrimSuffix(entry.Name(), ".whodis.json")
-		snapshot, err := store.readID(id)
-		if err != nil {
+		name := entry.Name()
+		id := strings.TrimSuffix(name, ".whodis.json")
+		if !snapshotIDPattern.MatchString(id) {
 			continue
 		}
-		metadata := Metadata{ID: snapshot.ID, Label: snapshot.Label, CreatedAt: snapshot.CreatedAt, Path: filepath.Join(store.Directory, entry.Name())}
-		for _, report := range snapshot.Batch.Reports {
-			metadata.Targets = appendUnique(metadata.Targets, report.Subject.Canonical)
-			metadata.Operations = appendUniqueOperation(metadata.Operations, report.Operation)
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		fullPath := filepath.Join(store.Directory, name)
+		if indexValid {
+			if cachedEntry, ok := cached.Entries[name]; ok && cachedEntry.matches(id, info) {
+				metadata := cachedEntry.Metadata
+				metadata.Path = fullPath
+				nextEntries[name] = snapshotIndexEntry{
+					Size:            info.Size(),
+					ModTimeUnixNano: info.ModTime().UnixNano(),
+					Metadata:        metadata,
+				}
+				items = append(items, metadata)
+				continue
+			}
+		}
+		dirty = true
+		if onParse != nil {
+			onParse(id)
+		}
+		snapshot, readErr := store.readID(id)
+		if readErr != nil {
+			continue
+		}
+		metadata := snapshotMetadata(snapshot, fullPath)
+		nextEntries[name] = snapshotIndexEntry{
+			Size:            info.Size(),
+			ModTimeUnixNano: info.ModTime().UnixNano(),
+			Metadata:        metadata,
 		}
 		items = append(items, metadata)
 	}
+	if indexValid && len(cached.Entries) != len(nextEntries) {
+		dirty = true
+	}
 	sort.Slice(items, func(left, right int) bool { return items[left].CreatedAt.After(items[right].CreatedAt) })
+	if dirty {
+		_ = store.writeIndex(snapshotIndex{Version: indexSchemaVersion, Entries: nextEntries})
+	}
 	return items, nil
 }
 
@@ -176,7 +241,159 @@ func (store *FileStore) Remove(reference string) error {
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("could not remove snapshot %s: %w", snapshot.ID, err)
 	}
+	store.deleteIndexEntry(filepath.Base(path))
 	return nil
+}
+
+func snapshotMetadata(snapshot Snapshot, fullPath string) Metadata {
+	metadata := Metadata{
+		ID:        snapshot.ID,
+		Label:     snapshot.Label,
+		CreatedAt: snapshot.CreatedAt,
+		Path:      fullPath,
+	}
+	for _, report := range snapshot.Batch.Reports {
+		metadata.Targets = appendUnique(metadata.Targets, report.Subject.Canonical)
+		metadata.Operations = appendUniqueOperation(metadata.Operations, report.Operation)
+	}
+	return metadata
+}
+
+func (store *FileStore) loadIndex() (snapshotIndex, bool) {
+	payload, err := readRegularFile(filepath.Join(store.Directory, indexFilename), maxIndexBytes, false)
+	if err != nil {
+		return snapshotIndex{}, false
+	}
+	var index snapshotIndex
+	if err := json.Unmarshal(payload, &index); err != nil {
+		return snapshotIndex{}, false
+	}
+	if index.Version != indexSchemaVersion || index.Entries == nil {
+		return snapshotIndex{}, false
+	}
+	return index, true
+}
+
+func (store *FileStore) writeIndex(index snapshotIndex) error {
+	payload, err := json.Marshal(index)
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	temporary, err := os.CreateTemp(store.Directory, ".index-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	removeTemporary := true
+	defer func() {
+		if removeTemporary {
+			_ = os.Remove(temporaryPath)
+		}
+	}()
+	if err := temporary.Chmod(0o600); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if _, err := temporary.Write(payload); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, filepath.Join(store.Directory, indexFilename)); err != nil {
+		return err
+	}
+	removeTemporary = false
+	return nil
+}
+
+func (store *FileStore) upsertIndexEntry(snapshot Snapshot, fullPath string) {
+	info, err := os.Lstat(fullPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	index, ok := store.loadIndex()
+	if !ok {
+		index = snapshotIndex{Version: indexSchemaVersion, Entries: make(map[string]snapshotIndexEntry)}
+	}
+	index.Entries[filepath.Base(fullPath)] = snapshotIndexEntry{
+		Size:            info.Size(),
+		ModTimeUnixNano: info.ModTime().UnixNano(),
+		Metadata:        snapshotMetadata(snapshot, fullPath),
+	}
+	_ = store.writeIndex(index)
+}
+
+func (store *FileStore) deleteIndexEntry(name string) {
+	index, ok := store.loadIndex()
+	if !ok {
+		return
+	}
+	if _, exists := index.Entries[name]; !exists {
+		return
+	}
+	delete(index.Entries, name)
+	_ = store.writeIndex(index)
+}
+
+func publishSnapshotFile(temporaryPath, path string, payload []byte, linkFn func(string, string) error) error {
+	err := linkFn(temporaryPath, path)
+	if err == nil {
+		return nil
+	}
+	if !isUnsupportedLinkError(err) {
+		return err
+	}
+	return writeExclusiveSnapshotFile(path, payload)
+}
+
+func writeExclusiveSnapshotFile(path string, payload []byte) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- path is validated inside store.Directory.
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = file.Close()
+			_ = os.Remove(path)
+		}
+	}()
+	if _, err := file.Write(payload); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func isUnsupportedLinkError(err error) bool {
+	if err == nil || errors.Is(err, os.ErrExist) {
+		return false
+	}
+	if errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.EOPNOTSUPP) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "operation not supported") ||
+		strings.Contains(message, "not supported") ||
+		strings.Contains(message, "function not implemented") ||
+		strings.Contains(message, "incorrect function")
 }
 
 func (store *FileStore) readID(id string) (Snapshot, error) {
@@ -254,7 +471,7 @@ func validateSnapshot(snapshot Snapshot) error {
 		return fmt.Errorf("snapshot contains unsupported report schema %d", snapshot.Batch.SchemaVersion)
 	}
 	for index, request := range snapshot.Requests {
-		if request.Operation == whodis.OperationDNSTransfer || request.Diagnose.Remote || request.Diagnose.Trace {
+		if request.Operation == whodis.OperationDNSTransfer || request.Diagnose.Remote || request.Diagnose.Trace || request.DNS.Globalping {
 			return fmt.Errorf("snapshot request %d contains an unsafe replay operation", index)
 		}
 		if err := whodis.ValidateInvestigationOptions(whodis.InvestigationOptions{
@@ -278,7 +495,7 @@ func validateSnapshot(snapshot Snapshot) error {
 }
 
 func supportedReportSchema(version int) bool {
-	return version == 4 || version == whodis.ReportSchemaVersion
+	return version == 4 || version == 5 || version == whodis.ReportSchemaVersion
 }
 
 func appendUnique(values []string, value string) []string {

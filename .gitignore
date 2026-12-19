@@ -1,6 +1,8 @@
 /dist/
 /build-gui/
 /.release-assets/
+/out/
+__pycache__/
 
 # Private local release planning notes.
 /LAUNCH_PLAN.md

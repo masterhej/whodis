@@ -1,6 +1,9 @@
 package whodis
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // ErrorKind allows command-line callers and future UIs to handle lookup
 // failures without string matching.
@@ -19,9 +22,12 @@ const (
 
 // LookupError wraps a failure with an actionable classification.
 type LookupError struct {
-	Kind    ErrorKind
-	Message string
-	Cause   error
+	Kind       ErrorKind
+	Message    string
+	Cause      error
+	Authority  string
+	RetryAfter time.Duration
+	Route      *RouteDecision
 }
 
 func (e *LookupError) Error() string {

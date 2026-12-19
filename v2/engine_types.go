@@ -6,7 +6,7 @@ import (
 )
 
 // ReportSchemaVersion is the version of Whodis's public JSON report schema.
-const ReportSchemaVersion = 5
+const ReportSchemaVersion = 6
 
 // Operation identifies one engine operation.
 type Operation string
@@ -45,11 +45,13 @@ type OperationError struct {
 // Finding is one deterministic diagnostic observation. Whodis intentionally
 // does not collapse findings into an opaque overall score.
 type Finding struct {
-	ID       string            `json:"id" yaml:"id"`
-	Severity Severity          `json:"severity" yaml:"severity"`
-	Title    string            `json:"title" yaml:"title"`
-	Summary  string            `json:"summary" yaml:"summary"`
-	Evidence map[string]string `json:"evidence,omitempty" yaml:"evidence,omitempty"`
+	ID           string            `json:"id" yaml:"id"`
+	Severity     Severity          `json:"severity" yaml:"severity"`
+	Title        string            `json:"title" yaml:"title"`
+	Summary      string            `json:"summary" yaml:"summary"`
+	Subject      string            `json:"subject,omitempty" yaml:"subject,omitempty"`
+	EvidenceRefs []string          `json:"evidence_refs,omitempty" yaml:"evidence_refs,omitempty"`
+	Evidence     map[string]string `json:"evidence,omitempty" yaml:"evidence,omitempty"`
 }
 
 // ProgressEvent is emitted at stable operation boundaries. Callbacks are
@@ -59,8 +61,18 @@ type ProgressEvent struct {
 	Operation Operation `json:"operation" yaml:"operation"`
 	Target    string    `json:"target" yaml:"target"`
 	Stage     string    `json:"stage" yaml:"stage"`
+	Index     int       `json:"index,omitempty" yaml:"index,omitempty"`
 	Completed int       `json:"completed,omitempty" yaml:"completed,omitempty"`
 	Total     int       `json:"total,omitempty" yaml:"total,omitempty"`
+}
+
+// StageTimeouts caps each provider call within the overall request deadline.
+// A zero duration adds no limit.
+type StageTimeouts struct {
+	Registration  time.Duration
+	DNS           time.Duration
+	Diagnose      time.Duration
+	Investigation time.Duration
 }
 
 // Request is the stable public input to Engine.Run.
@@ -73,10 +85,11 @@ type Request struct {
 	Diagnose      DiagnoseOptions      `json:"diagnose,omitempty" yaml:"diagnose,omitempty"`
 	Investigation InvestigationOptions `json:"investigation,omitempty" yaml:"investigation,omitempty"`
 	Timeout       time.Duration        `json:"-" yaml:"-"`
+	StageTimeouts StageTimeouts        `json:"-" yaml:"-"`
 	OnProgress    func(ProgressEvent)  `json:"-" yaml:"-"`
 }
 
-// RegistrationResult is the normalized registration portion of a v5 report.
+// RegistrationResult is the normalized registration portion of a report.
 // Query identity and observation time live once on the enclosing Report.
 type RegistrationResult struct {
 	Route        RouteDecision  `json:"route" yaml:"route"`
@@ -85,7 +98,7 @@ type RegistrationResult struct {
 	Sources      []Source       `json:"sources" yaml:"sources"`
 }
 
-// Report is the renderer-independent v5 result returned by Engine.Run.
+// Report is the renderer-independent result returned by Engine.Run.
 type Report struct {
 	SchemaVersion int                  `json:"schema_version" yaml:"schema_version"`
 	RequestID     string               `json:"request_id,omitempty" yaml:"request_id,omitempty"`
@@ -176,7 +189,7 @@ func registrationResult(result LookupResult) RegistrationResult {
 	return RegistrationResult{Route: result.Route, FallbackFrom: result.FallbackFrom, Object: result.Object, Sources: result.Sources}
 }
 
-// AsLookupResult converts a v5 registration section for consumers migrating
+// AsLookupResult converts a registration section for consumers migrating
 // from Whodis v1's standalone lookup model.
 func (result RegistrationResult) AsLookupResult(subject Subject, observedAt time.Time) LookupResult {
 	return LookupResult{SchemaVersion: 2, Query: subjectTarget(subject), Route: result.Route, FallbackFrom: result.FallbackFrom, RetrievedAt: observedAt, Object: result.Object, Sources: result.Sources}

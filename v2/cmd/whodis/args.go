@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,7 @@ func parseCLIArgs(args []string) (cliOptions, error) {
 	parser := cliArgParser{
 		options: cliOptions{
 			task: taskLookup, protocol: whodis.ProtocolAuto, fallback: whodis.FallbackUnavailable,
-			timeout: 15 * time.Second, color: "auto", jobs: 4,
+			timeout: 15 * time.Second, color: "auto", jobs: 4, schemaVersion: whodis.ReportSchemaVersion,
 		},
 	}
 	remaining, err := parseCommandPrefix(args, &parser.options, parser.appendField)
@@ -49,6 +50,38 @@ func (parser *cliArgParser) appendField(field whodis.ProjectionField) {
 		}
 	}
 	parser.options.fields = append(parser.options.fields, field)
+}
+
+func (parser *cliArgParser) appendFieldPaths(value string) error {
+	for _, path := range strings.Split(value, ",") {
+		path = strings.TrimSpace(path)
+		if err := validateFieldPath(path); err != nil {
+			return err
+		}
+		duplicate := false
+		for _, existing := range parser.options.fieldPaths {
+			if existing == path {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			parser.options.fieldPaths = append(parser.options.fieldPaths, path)
+		}
+	}
+	return nil
+}
+
+func validateFieldPath(path string) error {
+	if path == "" {
+		return fmt.Errorf("--fields requires a non-empty dot path")
+	}
+	for _, segment := range strings.Split(path, ".") {
+		if segment == "" {
+			return fmt.Errorf("invalid empty segment in field path %q", path)
+		}
+	}
+	return nil
 }
 
 func (parser *cliArgParser) finalize() {
@@ -90,6 +123,9 @@ func (parser *cliArgParser) parseRemaining() error {
 }
 
 func (parser *cliArgParser) parseOption(name, inline string, hasInline bool) (bool, error) {
+	if handled, err := parser.parsePowerUserOption(name, inline, hasInline); handled || err != nil {
+		return handled, err
+	}
 	if handled, err := parser.parseGeneralOption(name, inline, hasInline); handled || err != nil {
 		return handled, err
 	}
@@ -114,6 +150,56 @@ func (parser *cliArgParser) value(name, inline string, hasInline bool) (string, 
 	}
 	parser.index++
 	return parser.args[parser.index], nil
+}
+
+func (parser *cliArgParser) parsePowerUserOption(name, inline string, hasInline bool) (bool, error) {
+	value := func() (string, error) { return parser.value(name, inline, hasInline) }
+	switch name {
+	case "-F", "--fields":
+		v, err := value()
+		if err != nil {
+			return true, err
+		}
+		if err := parser.appendFieldPaths(v); err != nil {
+			return true, err
+		}
+	case "--why":
+		v, err := value()
+		if err != nil {
+			return true, err
+		}
+		parser.options.whyFinding = strings.TrimSpace(v)
+		if parser.options.whyFinding == "" {
+			return true, fmt.Errorf("--why requires a non-empty finding ID")
+		}
+	case "--bundle":
+		v, err := value()
+		if err != nil {
+			return true, err
+		}
+		parser.options.bundlePath = strings.TrimSpace(v)
+		if parser.options.bundlePath == "" || parser.options.bundlePath == "-" {
+			return true, fmt.Errorf("--bundle requires a directory or .zip path")
+		}
+	case "--redact":
+		if hasInline {
+			return true, fmt.Errorf("--redact does not take a value")
+		}
+		parser.options.redact = true
+	case "--schema":
+		v, err := value()
+		if err != nil {
+			return true, err
+		}
+		schema, parseErr := strconv.Atoi(strings.TrimSpace(v))
+		if parseErr != nil || (schema != 5 && schema != 6) {
+			return true, fmt.Errorf("--schema must be 5 or 6")
+		}
+		parser.options.schemaVersion = schema
+	default:
+		return false, nil
+	}
+	return true, nil
 }
 
 func (parser *cliArgParser) parseGeneralOption(name, inline string, hasInline bool) (bool, error) {
@@ -201,6 +287,12 @@ func (parser *cliArgParser) parseGeneralOption(name, inline string, hasInline bo
 		parser.options.force = true
 	case "--save":
 		parser.options.saveSnapshot = true
+	case "--resume":
+		v, err := parser.parseResumePath(name, inline, hasInline)
+		if err != nil {
+			return true, err
+		}
+		parser.options.resume = v
 	case "--label":
 		v, err := value()
 		if err != nil {
@@ -435,6 +527,28 @@ func (parser *cliArgParser) parseInvestigationOption(name, inline string, hasInl
 			return true, err
 		}
 		parser.options.otxEndpoint = strings.TrimSpace(v)
+	case "--rpki-endpoint":
+		v, err := value()
+		if err != nil {
+			return true, err
+		}
+		parser.options.rpkiEndpoint = strings.TrimSpace(v)
+	case "--ct-endpoint":
+		v, err := value()
+		if err != nil {
+			return true, err
+		}
+		parser.options.ctEndpoint = strings.TrimSpace(v)
+	case "--cloud-ranges":
+		if hasInline {
+			return true, fmt.Errorf("--cloud-ranges does not take a value")
+		}
+		parser.options.cloudRanges, parser.options.cloudRangesSet = true, true
+	case "--no-cloud-ranges":
+		if hasInline {
+			return true, fmt.Errorf("--no-cloud-ranges does not take a value")
+		}
+		parser.options.cloudRanges, parser.options.cloudRangesSet = false, true
 	default:
 		return false, nil
 	}
@@ -477,13 +591,15 @@ func validateDNSCLIOptions(options cliOptions) error {
 
 func validateInvestigationCLIOptions(options cliOptions) error {
 	hasInvestigationOptions := len(options.enrichments) > 0 || options.relatedLimit > 0 || options.linkProvidersSet ||
-		options.investigationLink != "" || options.otxEndpoint != ""
+		options.investigationLink != "" || options.otxEndpoint != "" || options.rpkiEndpoint != "" || options.ctEndpoint != "" || options.cloudRangesSet
 	if hasInvestigationOptions && options.task != taskInvestigate {
-		return fmt.Errorf("--enrich, --related-limit, --research-links, --investigation-link, and --otx-endpoint require investigate")
+		return fmt.Errorf("--enrich, --related-limit, --research-links, --investigation-link, --otx-endpoint, --rpki-endpoint, --ct-endpoint, and --cloud-ranges require investigate")
 	}
 	for _, provider := range options.enrichments {
-		if provider != "otx" {
-			return fmt.Errorf("unknown enrichment provider %q; choose otx", provider)
+		switch provider {
+		case "otx", "rpki", "ct":
+		default:
+			return fmt.Errorf("unknown enrichment provider %q; choose otx, rpki, or ct", provider)
 		}
 	}
 	if options.task != taskInvestigate {
@@ -492,7 +608,15 @@ func validateInvestigationCLIOptions(options cliOptions) error {
 	return whodis.ValidateInvestigationOptions(whodis.InvestigationOptions{
 		RelatedLimit: options.relatedLimit, LinkProviders: options.linkProviders,
 		ExternalLinkTemplate: options.investigationLink, OTXEndpoint: options.otxEndpoint,
+		RPKIEndpoint: options.rpkiEndpoint, CTEndpoint: options.ctEndpoint,
 	})
+}
+
+func validatePowerUserCLIOptions(options cliOptions) error {
+	if len(options.fieldPaths) > 0 && len(options.fields) > 0 {
+		return fmt.Errorf("-F/--fields cannot be combined with legacy get or expires projections")
+	}
+	return nil
 }
 
 func validateTransferCLIOptions(options cliOptions) error {
@@ -533,6 +657,18 @@ func countTSIGSecretSources(options cliOptions) int {
 	return count
 }
 
+func (parser *cliArgParser) parseResumePath(name, inline string, hasInline bool) (string, error) {
+	v, err := parser.value(name, inline, hasInline)
+	if err != nil {
+		return "", err
+	}
+	v = strings.TrimSpace(v)
+	if v == "" || v == "-" {
+		return "", fmt.Errorf("--resume requires a file path")
+	}
+	return v, nil
+}
+
 func validateSnapshotCLIOptions(options cliOptions) error {
 	if options.snapshotLabel != "" && !options.saveSnapshot {
 		return fmt.Errorf("--label requires --save")
@@ -544,4 +680,48 @@ func validateSnapshotCLIOptions(options cliOptions) error {
 		return fmt.Errorf("third-party enrichment results cannot be snapshotted; omit --enrich")
 	}
 	return nil
+}
+
+func validateResumeCLIOptions(options cliOptions) error {
+	if options.resume == "" {
+		return nil
+	}
+	if options.saveSnapshot {
+		return fmt.Errorf("--resume cannot be combined with --save")
+	}
+	if len(options.fields) > 0 || len(options.fieldPaths) > 0 {
+		return fmt.Errorf("--resume cannot be combined with field projections")
+	}
+	if options.whyFinding != "" {
+		return fmt.Errorf("--resume cannot be combined with --why")
+	}
+	if options.bundlePath != "" {
+		return fmt.Errorf("--resume cannot be combined with --bundle")
+	}
+	if options.formatSet {
+		format, err := whodis.ParseFormat(options.format)
+		if err != nil {
+			return err
+		}
+		if format != whodis.FormatNDJSON {
+			return fmt.Errorf("--resume requires ndjson format")
+		}
+	}
+	if options.output != "" && !sameFilePath(options.output, options.resume) {
+		return fmt.Errorf("--output %q must match --resume %q", options.output, options.resume)
+	}
+	return nil
+}
+
+func sameFilePath(left, right string) bool {
+	if left == "-" || right == "-" {
+		return false
+	}
+	cleanLeft, cleanRight := filepath.Clean(left), filepath.Clean(right)
+	if cleanLeft == cleanRight {
+		return true
+	}
+	absLeft, errLeft := filepath.Abs(cleanLeft)
+	absRight, errRight := filepath.Abs(cleanRight)
+	return errLeft == nil && errRight == nil && absLeft == absRight
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -23,6 +24,7 @@ const (
 	SubjectIP                SubjectKind = "ip"
 	SubjectPrefix            SubjectKind = "prefix"
 	SubjectASN               SubjectKind = "asn"
+	SubjectEntity            SubjectKind = "entity"
 )
 
 // Subject preserves the user's input while exposing the exact canonical name
@@ -149,6 +151,30 @@ func parsePrefixedASN(value string) (canonical string, recognized bool, err erro
 	return strconv.FormatUint(number, 10), true, nil
 }
 
+var entityHandlePattern = regexp.MustCompile(`^[A-Za-z0-9]+(-[A-Za-z0-9]+)*-([A-Za-z0-9]{2,16})$`)
+
+// Keep offline classification conservative. Only RIR and IANA object tags
+// qualify, since arbitrary hyphenated DNS labels are also valid targets.
+func entityTag(value string) (string, bool) {
+	if len(value) > 253 || !strings.Contains(value, "-") {
+		return "", false
+	}
+	parts := entityHandlePattern.FindStringSubmatch(value)
+	if parts == nil {
+		return "", false
+	}
+	tag := strings.ToUpper(parts[2])
+	switch tag {
+	case "ARIN", "LACNIC", "APNIC", "RIPE", "AFRINIC", "FRNIC", "GLAUCA", "NORID", "CTR", "RCODE3":
+		return tag, true
+	case "MNT":
+		if strings.HasPrefix(strings.ToUpper(value), "RIPE-NCC-") {
+			return "RIPE", true
+		}
+	}
+	return "", false
+}
+
 func parseRegistrationSubject(original, value string) (Subject, error) {
 	if canonical, recognized, err := parsePrefixedASN(value); recognized {
 		if err != nil {
@@ -168,15 +194,49 @@ func parseRegistrationSubject(original, value string) (Subject, error) {
 	if prefix, err := netip.ParsePrefix(value); err == nil {
 		return Subject{Original: original, Canonical: prefix.Masked().String(), Kind: SubjectPrefix}, nil
 	}
+	if _, ok := entityTag(value); ok && original == value {
+		return Subject{Original: original, Canonical: strings.ToUpper(value), Kind: SubjectEntity}, nil
+	}
 	canonical, err := ParseDNSName(value)
 	if err != nil || canonical == "." || strings.Contains(canonical, "_") || strings.Contains(canonical, "*") {
 		return Subject{}, lookupError(ErrorInvalidInput, "invalid registration target", err)
 	}
-	registrable := canonical
-	if value, suffixErr := publicsuffix.EffectiveTLDPlusOne(canonical); suffixErr == nil {
-		registrable = value
-	}
+	registrable := icannRegistrationDomain(canonical)
 	return Subject{Original: original, Canonical: canonical, Kind: SubjectRegistrableDomain, RegistrationDomain: registrable}, nil
+}
+
+// icannRegistrationDomain derives the ICANN registrable domain (eTLD+1) using
+// only ICANN-managed suffixes. Private PSL entries such as github.io or
+// herokuapp.com step up to their enclosing ICANN suffix so registration lookups
+// target the actual registered domain rather than a tenant subdomain.
+func icannRegistrationDomain(canonical string) string {
+	candidate := canonical
+	for {
+		suffix, icann := publicsuffix.PublicSuffix(candidate)
+		if icann || !strings.Contains(suffix, ".") {
+			return plusOneLabel(canonical, suffix)
+		}
+		_, rest, found := strings.Cut(suffix, ".")
+		if !found || len(rest) >= len(candidate) {
+			return canonical
+		}
+		candidate = rest
+	}
+}
+
+func plusOneLabel(domain, suffix string) string {
+	if len(domain) <= len(suffix) {
+		return domain
+	}
+	prefixLen := len(domain) - len(suffix) - 1
+	if domain[prefixLen] != '.' || domain[prefixLen+1:] != suffix {
+		return domain
+	}
+	index := strings.LastIndexByte(domain[:prefixLen], '.')
+	if index < 0 {
+		return domain
+	}
+	return domain[index+1:]
 }
 
 func parseDNSSubject(original, value string, reverseIP bool) (Subject, error) {
@@ -207,6 +267,8 @@ func subjectTarget(subject Subject) Target {
 		kind = KindIP
 	case SubjectASN:
 		kind = KindASN
+	case SubjectEntity:
+		kind = KindEntity
 	}
 	canonical := subject.Canonical
 	if subject.RegistrationDomain != "" {

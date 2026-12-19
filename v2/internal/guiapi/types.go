@@ -6,7 +6,7 @@ import (
 	"github.com/Alex9001/whodis/v2"
 )
 
-const ProtocolVersion = 5
+const ProtocolVersion = 6
 
 type request struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -32,6 +32,10 @@ type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    any    `json:"data,omitempty"`
+}
+
+type helloParams struct {
+	ProtocolVersion int `json:"protocol_version,omitempty"`
 }
 
 type helloResult struct {
@@ -63,6 +67,7 @@ type runParams struct {
 	DNS              whodis.DNSOptions           `json:"dns,omitempty"`
 	Diagnose         whodis.DiagnoseOptions      `json:"diagnose,omitempty"`
 	Investigation    whodis.InvestigationOptions `json:"investigation,omitempty"`
+	NetworkPolicy    *whodis.NetworkPolicy       `json:"network_policy,omitempty"`
 	BaseToken        string                      `json:"base_token,omitempty"`
 	ReplaceIndices   []int                       `json:"replace_indices,omitempty"`
 }
@@ -71,10 +76,16 @@ type cancelParams struct {
 	RequestID json.RawMessage `json:"request_id"`
 }
 
+type rawParams struct {
+	Token string `json:"token"`
+	Index int    `json:"index"`
+}
+
 type exportParams struct {
-	Token  string   `json:"token"`
-	Format string   `json:"format"`
-	Fields []string `json:"fields,omitempty"`
+	Token         string   `json:"token"`
+	Format        string   `json:"format"`
+	Fields        []string `json:"fields,omitempty"`
+	PrivacyRedact bool     `json:"privacy_redact,omitempty"`
 }
 
 type rawSource struct {
@@ -85,9 +96,18 @@ type rawSource struct {
 }
 
 type reportItem struct {
-	Input      string        `json:"input"`
-	Report     whodis.Report `json:"report"`
-	RawSources []rawSource   `json:"raw_sources,omitempty"`
+	Input        string        `json:"input"`
+	Report       whodis.Report `json:"report"`
+	RawSources   []rawSource   `json:"raw_sources,omitempty"`
+	RawOmitted   bool          `json:"raw_omitted,omitempty"`
+	RawAvailable bool          `json:"raw_available,omitempty"`
+}
+
+type rawResult struct {
+	Token      string      `json:"token"`
+	Index      int         `json:"index"`
+	Input      string      `json:"input"`
+	RawSources []rawSource `json:"raw_sources"`
 }
 
 type runResult struct {

@@ -14,27 +14,29 @@
       a score-free homepage audit.
     </p>
     <p>
-      The native desktop application provides registration, DNS query,
-      resolver comparison, delegation, web, TLS, mail, stack, homepage
-      observations, related-domain, findings, batch, and raw-source views
-      without requiring the command-line application.
+      The native desktop workbench provides multi-tab registration, inline DNS
+      query, resolver comparison, delegation, web, TLS, mail, stack, homepage
+      observations, related-domain, findings, contacts, side-by-side tab
+      comparison, snapshots/diff/policy checks, streaming batch, and raw-source
+      views without requiring the command-line application.
     </p>
   </description>
   <launchable type="desktop-id">net.cyberbrand.whodis.desktop</launchable>
   <developer_name>Aleksandr Oreshkin</developer_name>
-  <url type="homepage">https://github.com/Alex9001/whodis</url>
-  <url type="bugtracker">https://github.com/Alex9001/whodis/issues</url>
+  <url type="homepage">https://github.com/masterhej/whodis</url>
+  <url type="bugtracker">https://github.com/masterhej/whodis/issues</url>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/Alex9001/whodis/main/docs/whodis-gui-registration.png</image>
-      <caption>Registration overview</caption>
+      <image>https://raw.githubusercontent.com/masterhej/whodis/main/docs/whodis-gui-registration.png</image>
+      <caption>Registration and infrastructure overview</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/Alex9001/whodis/main/docs/whodis-gui-dns.png</image>
-      <caption>Public DNS inventory</caption>
+      <image>https://raw.githubusercontent.com/masterhej/whodis/main/docs/whodis-gui-dns.png</image>
+      <caption>Public DNS inventory and inline query workbench</caption>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.6.0" date="2026-12-19"/>
     <release version="2.5.7" date="2026-12-10"/>
     <release version="2.5.6" date="2026-12-07"/>
     <release version="2.5.4" date="2026-10-02"/>

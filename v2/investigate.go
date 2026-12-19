@@ -2,12 +2,11 @@ package whodis
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -117,20 +116,30 @@ type InvestigationLinkProvider struct {
 // NetworkObservation attributes one public web address without conflating the
 // network operator with the site's customer-facing hosting provider.
 type NetworkObservation struct {
-	Address     string              `json:"address" yaml:"address"`
-	PTR         []string            `json:"ptr,omitempty" yaml:"ptr,omitempty"`
-	NetworkName string              `json:"network_name,omitempty" yaml:"network_name,omitempty"`
-	Operator    string              `json:"operator,omitempty" yaml:"operator,omitempty"`
-	Provider    string              `json:"provider,omitempty" yaml:"provider,omitempty"`
-	CIDR        []string            `json:"cidr,omitempty" yaml:"cidr,omitempty"`
-	Country     string              `json:"country,omitempty" yaml:"country,omitempty"`
-	Source      string              `json:"source,omitempty" yaml:"source,omitempty"`
-	Links       []InvestigationLink `json:"links,omitempty" yaml:"links,omitempty"`
+	FCrDNS        string              `json:"fcrdns" yaml:"fcrdns"`
+	CloudProvider string              `json:"cloud_provider,omitempty" yaml:"cloud_provider,omitempty"`
+	CloudService  string              `json:"cloud_service,omitempty" yaml:"cloud_service,omitempty"`
+	CloudRegion   string              `json:"cloud_region,omitempty" yaml:"cloud_region,omitempty"`
+	CloudPrefix   string              `json:"cloud_prefix,omitempty" yaml:"cloud_prefix,omitempty"`
+	CloudSource   string              `json:"cloud_source,omitempty" yaml:"cloud_source,omitempty"`
+	OriginASN     string              `json:"origin_asn,omitempty" yaml:"origin_asn,omitempty"`
+	OriginSource  string              `json:"origin_source,omitempty" yaml:"origin_source,omitempty"`
+	RPKIStatus    string              `json:"rpki_status,omitempty" yaml:"rpki_status,omitempty"`
+	Address       string              `json:"address" yaml:"address"`
+	PTR           []string            `json:"ptr,omitempty" yaml:"ptr,omitempty"`
+	NetworkName   string              `json:"network_name,omitempty" yaml:"network_name,omitempty"`
+	Operator      string              `json:"operator,omitempty" yaml:"operator,omitempty"`
+	Provider      string              `json:"provider,omitempty" yaml:"provider,omitempty"`
+	CIDR          []string            `json:"cidr,omitempty" yaml:"cidr,omitempty"`
+	Country       string              `json:"country,omitempty" yaml:"country,omitempty"`
+	Source        string              `json:"source,omitempty" yaml:"source,omitempty"`
+	Links         []InvestigationLink `json:"links,omitempty" yaml:"links,omitempty"`
 }
 
 // RelatedObservation is one historical provider observation, optionally
 // checked against current DNS. It is not an ownership assertion.
 type RelatedObservation struct {
+	Source        string       `json:"source,omitempty" yaml:"source,omitempty"`
 	Provider      string       `json:"provider" yaml:"provider"`
 	Hostname      string       `json:"hostname" yaml:"hostname"`
 	Address       string       `json:"address" yaml:"address"`
@@ -145,6 +154,7 @@ type RelatedObservation struct {
 // InvestigationReport is the renderer-independent technology and
 // infrastructure profile attached to an investigate report.
 type InvestigationReport struct {
+	SecurityTxt    *SecurityTxtProfile  `json:"security_txt,omitempty" yaml:"security_txt,omitempty"`
 	Domain         string               `json:"domain" yaml:"domain"`
 	Summary        string               `json:"summary" yaml:"summary"`
 	Components     []StackComponent     `json:"components,omitempty" yaml:"components,omitempty"`
@@ -161,14 +171,21 @@ type InvestigationReport struct {
 // InvestigationOptions controls bounded local profiling and explicitly named
 // third-party enrichments. Tokens and clients are never serialized.
 type InvestigationOptions struct {
-	DNS                  DNSOptions   `json:"dns,omitempty" yaml:"dns,omitempty"`
-	Enrichments          []string     `json:"enrichments,omitempty" yaml:"enrichments,omitempty"`
-	RelatedLimit         int          `json:"related_limit,omitempty" yaml:"related_limit,omitempty"`
-	LinkProviders        []string     `json:"link_providers,omitempty" yaml:"link_providers,omitempty"`
-	ExternalLinkTemplate string       `json:"external_link_template,omitempty" yaml:"external_link_template,omitempty"`
-	OTXEndpoint          string       `json:"otx_endpoint,omitempty" yaml:"otx_endpoint,omitempty"`
-	OTXToken             string       `json:"-" yaml:"-"`
-	HTTPClient           *http.Client `json:"-" yaml:"-"`
+	CloudRanges            bool              `json:"cloud_ranges,omitempty" yaml:"cloud_ranges,omitempty"`
+	CloudRangesAutoRefresh bool              `json:"cloud_ranges_auto_refresh,omitempty" yaml:"cloud_ranges_auto_refresh,omitempty"`
+	CloudRangeStore        *CloudRangeStore  `json:"-" yaml:"-"`
+	CloudRangeProviders    []string          `json:"cloud_range_providers,omitempty" yaml:"cloud_range_providers,omitempty"`
+	CloudRangeEndpoints    map[string]string `json:"-" yaml:"-"`
+	RPKIEndpoint           string            `json:"-" yaml:"-"`
+	CTEndpoint             string            `json:"-" yaml:"-"`
+	DNS                    DNSOptions        `json:"dns,omitempty" yaml:"dns,omitempty"`
+	Enrichments            []string          `json:"enrichments,omitempty" yaml:"enrichments,omitempty"`
+	RelatedLimit           int               `json:"related_limit,omitempty" yaml:"related_limit,omitempty"`
+	LinkProviders          []string          `json:"link_providers,omitempty" yaml:"link_providers,omitempty"`
+	ExternalLinkTemplate   string            `json:"external_link_template,omitempty" yaml:"external_link_template,omitempty"`
+	OTXEndpoint            string            `json:"otx_endpoint,omitempty" yaml:"otx_endpoint,omitempty"`
+	OTXToken               string            `json:"-" yaml:"-"`
+	HTTPClient             *http.Client      `json:"-" yaml:"-"`
 }
 
 // InvestigationSeed is the public, bounded input given to enrichment
@@ -180,14 +197,17 @@ type InvestigationSeed struct {
 
 // EnrichmentOptions are shared controls passed to a named provider.
 type EnrichmentOptions struct {
-	Limit      int
-	Endpoint   string
-	Token      string
-	HTTPClient *http.Client
+	CloudRangeStore *CloudRangeStore
+	Limit           int
+	Endpoint        string
+	Token           string
+	HTTPClient      *http.Client
 }
 
 // EnrichmentResult is a provider's bounded set of historical observations.
 type EnrichmentResult struct {
+	Routes   []RouteObservation
+	Findings []Finding
 	Related  []RelatedObservation
 	Total    int
 	Warnings []string
@@ -218,6 +238,11 @@ func ValidateInvestigationOptions(options InvestigationOptions) error {
 	if strings.EqualFold(strings.TrimSpace(options.ExternalLinkTemplate), "off") && len(options.LinkProviders) > 0 {
 		return fmt.Errorf("external link template off conflicts with link providers")
 	}
+	for _, endpoint := range []string{options.RPKIEndpoint, options.CTEndpoint} {
+		if err := validateHTTPSProviderURL(strings.TrimSpace(endpoint)); err != nil {
+			return err
+		}
+	}
 	if endpoint := strings.TrimSpace(options.OTXEndpoint); endpoint != "" {
 		parsed, err := url.Parse(endpoint)
 		if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Scheme != "https" || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -227,12 +252,26 @@ func ValidateInvestigationOptions(options InvestigationOptions) error {
 	return nil
 }
 
+func validateHTTPSProviderURL(endpoint string) error {
+	if endpoint == "" {
+		return nil
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Scheme != "https" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return lookupError(ErrorInvalidInput, "enrichment endpoint must be HTTPS without credentials, query, or fragment", err)
+	}
+	return nil
+}
+
 type nativeInvestigationProvider struct {
 	dns                DNSProvider
 	registration       RegistrationProvider
 	networkPolicy      NetworkPolicy
+	fingerprinterMu    sync.Mutex
+	fingerprintsLoaded bool
 	fingerprinter      *wappalyzer.Wappalyze
 	fingerprintImplies map[string][]string
+	loadFingerprints   func() (*wappalyzer.Wappalyze, map[string][]string)
 	enrichments        map[string]EnrichmentProvider
 	registrationSlots  chan struct{}
 	probeSlots         chan struct{}
@@ -259,8 +298,22 @@ func fingerprintResources() (*wappalyzer.Wappalyze, map[string][]string) {
 	return sharedFingerprintResources.fingerprinter, sharedFingerprintResources.implications
 }
 
+func (provider *nativeInvestigationProvider) fingerprints() (*wappalyzer.Wappalyze, map[string][]string) {
+	provider.fingerprinterMu.Lock()
+	defer provider.fingerprinterMu.Unlock()
+	if !provider.fingerprintsLoaded {
+		loader := provider.loadFingerprints
+		if loader == nil {
+			loader = fingerprintResources
+		}
+		provider.fingerprinter, provider.fingerprintImplies = loader()
+		provider.fingerprintsLoaded = true
+	}
+	return provider.fingerprinter, provider.fingerprintImplies
+}
+
 func newNativeInvestigationProvider(dns DNSProvider, registration RegistrationProvider, policy NetworkPolicy, enrichments map[string]EnrichmentProvider, registrationSlots, probeSlots chan struct{}) InvestigationProvider {
-	registered := make(map[string]EnrichmentProvider, len(enrichments)+1)
+	registered := make(map[string]EnrichmentProvider, len(enrichments)+3)
 	for name, provider := range enrichments {
 		if provider != nil {
 			registered[strings.ToLower(strings.TrimSpace(name))] = provider
@@ -269,14 +322,99 @@ func newNativeInvestigationProvider(dns DNSProvider, registration RegistrationPr
 	if _, exists := registered["otx"]; !exists {
 		registered["otx"] = &otxEnrichmentProvider{networkPolicy: policy, slots: make(chan struct{}, 2)}
 	}
-	fingerprinter, implications := fingerprintResources()
+	if registered["ct"] == nil {
+		registered["ct"] = &ctEnrichmentProvider{networkPolicy: policy}
+	}
+	if registered["rpki"] == nil {
+		registered["rpki"] = &rpkiEnrichmentProvider{networkPolicy: policy}
+	}
 	if registrationSlots == nil {
 		registrationSlots = make(chan struct{}, 4)
 	}
 	if probeSlots == nil {
 		probeSlots = make(chan struct{}, 32)
 	}
-	return &nativeInvestigationProvider{dns: dns, registration: registration, networkPolicy: policy, fingerprinter: fingerprinter, fingerprintImplies: implications, enrichments: registered, registrationSlots: registrationSlots, probeSlots: probeSlots}
+	return &nativeInvestigationProvider{
+		dns:               dns,
+		registration:      registration,
+		networkPolicy:     policy,
+		loadFingerprints:  fingerprintResources,
+		enrichments:       registered,
+		registrationSlots: registrationSlots,
+		probeSlots:        probeSlots,
+	}
+}
+
+type sharedHomepageKey struct{}
+
+type sharedHomepageObservation struct {
+	primaryEndpoint string
+	mu              sync.Mutex
+	attempted       bool
+	observation     webInvestigationObservation
+	err             error
+}
+
+func newSharedHomepageObservation(domain string) *sharedHomepageObservation {
+	return &sharedHomepageObservation{primaryEndpoint: "https://" + normalizeDNSName(domain) + "/"}
+}
+
+func withSharedHomepage(ctx context.Context, shared *sharedHomepageObservation) context.Context {
+	if shared == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sharedHomepageKey{}, shared)
+}
+
+func sharedHomepageFromContext(ctx context.Context) *sharedHomepageObservation {
+	if ctx == nil {
+		return nil
+	}
+	shared, _ := ctx.Value(sharedHomepageKey{}).(*sharedHomepageObservation)
+	return shared
+}
+
+func (shared *sharedHomepageObservation) record(endpoint string, observation webInvestigationObservation, err error) {
+	if shared == nil || endpoint != shared.primaryEndpoint {
+		return
+	}
+	shared.mu.Lock()
+	shared.attempted = true
+	shared.observation = observation
+	shared.err = err
+	shared.mu.Unlock()
+}
+
+func (shared *sharedHomepageObservation) result() (webInvestigationObservation, error, bool) {
+	if shared == nil {
+		return webInvestigationObservation{}, nil, false
+	}
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	return shared.observation, shared.err, shared.attempted
+}
+
+type prefetchedWebKey struct{}
+
+type prefetchedWebObservation struct {
+	done        chan struct{}
+	observation webInvestigationObservation
+	err         error
+}
+
+func withPrefetchedWeb(ctx context.Context, prefetched *prefetchedWebObservation) context.Context {
+	if prefetched == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, prefetchedWebKey{}, prefetched)
+}
+
+func prefetchedWebFromContext(ctx context.Context) *prefetchedWebObservation {
+	if ctx == nil {
+		return nil
+	}
+	prefetched, _ := ctx.Value(prefetchedWebKey{}).(*prefetchedWebObservation)
+	return prefetched
 }
 
 func (provider *nativeInvestigationProvider) Investigate(ctx context.Context, subject Subject, diagnosis *DiagnosisReport, options InvestigationOptions) (*InvestigationReport, error) {
@@ -318,18 +456,17 @@ func (provider *nativeInvestigationProvider) Investigate(ctx context.Context, su
 	var webErr error
 	var networks []NetworkObservation
 	var networkWarnings []string
+	var fingerprinter *wappalyzer.Wappalyze
+	var fingerprintImplies map[string][]string
 	var group sync.WaitGroup
-	group.Add(2)
+	group.Add(3)
 	go func() {
 		defer group.Done()
-		select {
-		case provider.probeSlots <- struct{}{}:
-			defer func() { <-provider.probeSlots }()
-		case <-ctx.Done():
-			webErr = ctx.Err()
-			return
-		}
-		web, webErr = provider.fetchWeb(ctx, domain, options.HTTPClient)
+		fingerprinter, fingerprintImplies = provider.fingerprints()
+	}()
+	go func() {
+		defer group.Done()
+		web, webErr = provider.resolveWebObservation(ctx, domain, options)
 	}()
 	go func() {
 		defer group.Done()
@@ -337,13 +474,18 @@ func (provider *nativeInvestigationProvider) Investigate(ctx context.Context, su
 	}()
 	group.Wait()
 	report.Networks = networks
+	report.SecurityTxt = provider.securityTxt(ctx, domain, options)
+	if profile := report.SecurityTxt; profile != nil && !profile.Expires.IsZero() && profile.Expires.Before(time.Now()) {
+		report.Findings = append(report.Findings, Finding{ID: "web.security_txt.expired", Title: "Expired security.txt", Severity: SeverityWarning, Summary: "The security contact file has expired.", Evidence: findingEvidence("url", profile.URL, "expires", profile.Expires.Format(time.RFC3339))})
+	}
+	options.CloudRangeStore = provider.applyCloudRanges(ctx, report, options)
 	report.Warnings = append(report.Warnings, networkWarnings...)
 	if webErr != nil {
 		report.Warnings = append(report.Warnings, "web fingerprint: "+webErr.Error())
 	}
 
 	components := newComponentAccumulator()
-	components.addWeb(provider.fingerprinter, provider.fingerprintImplies, web)
+	components.addWeb(fingerprinter, fingerprintImplies, web)
 	homepage, webComponents, webFindings := analyzeHomepage(web)
 	for _, component := range webComponents {
 		components.add(component)
@@ -362,10 +504,18 @@ func (provider *nativeInvestigationProvider) Investigate(ctx context.Context, su
 			return nil, lookupError(ErrorInvalidInput, fmt.Sprintf("unknown enrichment provider %q", requested), nil)
 		}
 		providerOptions := EnrichmentOptions{Limit: limit, HTTPClient: options.HTTPClient}
-		if requested == "otx" {
+		switch requested {
+		case "ct":
+			providerOptions.Endpoint = options.CTEndpoint
+		case "rpki":
+			providerOptions.Endpoint = options.RPKIEndpoint
+			providerOptions.CloudRangeStore = options.CloudRangeStore
+		case "otx":
 			providerOptions.Endpoint, providerOptions.Token = options.OTXEndpoint, options.OTXToken
 		}
 		result, enrichErr := enrichment.Enrich(ctx, seed, providerOptions)
+		report.Findings = append(report.Findings, result.Findings...)
+		applyRoutes(report.Networks, result.Routes)
 		for _, related := range result.Related {
 			hostname := normalizeDNSName(related.Hostname)
 			if hostname == domain || hostname == "www."+domain {
@@ -427,10 +577,113 @@ type webInvestigationObservation struct {
 	Truncated       bool
 }
 
+func webObservationEndpoints(domain string) []string {
+	domain = normalizeDNSName(domain)
+	if domain == "" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(strings.Trim(domain, "[]")); err == nil {
+		host := addr.String()
+		if addr.Is6() {
+			host = "[" + host + "]"
+		}
+		return []string{"https://" + host + "/", "http://" + host + "/"}
+	}
+	endpoints := []string{"https://" + domain + "/", "http://" + domain + "/"}
+	if !strings.HasPrefix(domain, "www.") {
+		endpoints = append(endpoints, "https://www."+domain+"/", "http://www."+domain+"/")
+	}
+	return endpoints
+}
+
+func remainingWebEndpoints(domain, attempted string) []string {
+	var remaining []string
+	for _, endpoint := range webObservationEndpoints(domain) {
+		if endpoint != attempted {
+			remaining = append(remaining, endpoint)
+		}
+	}
+	return remaining
+}
+
+func buildWebObservation(endpoint string, response *http.Response, body []byte) webInvestigationObservation {
+	truncated := len(body) > maximumInvestigationBody
+	if truncated {
+		body = body[:maximumInvestigationBody]
+	}
+	finalURL := endpoint
+	if response.Request != nil && response.Request.URL != nil {
+		finalURL = sanitizedObservationURL(response.Request.URL)
+	}
+	encoding := cleanHeaderValue(response.Header.Get("Content-Encoding"))
+	if response.Uncompressed && encoding == "" {
+		encoding = "gzip"
+	}
+	contentLength := response.ContentLength
+	if contentLength < 0 {
+		contentLength = 0
+	}
+	return webInvestigationObservation{
+		URL: finalURL, Status: response.StatusCode, HTTPVersion: response.Proto,
+		ContentType: cleanHeaderValue(response.Header.Get("Content-Type")), ContentEncoding: encoding,
+		ContentLength: contentLength, Headers: response.Header.Clone(), Body: body, Truncated: truncated,
+	}
+}
+
+func (provider *nativeInvestigationProvider) resolveWebObservation(ctx context.Context, domain string, options InvestigationOptions) (webInvestigationObservation, error) {
+	if options.HTTPClient == nil {
+		if shared := sharedHomepageFromContext(ctx); shared != nil {
+			observation, sharedErr, attempted := shared.result()
+			if attempted {
+				if sharedErr == nil && observation.URL != "" {
+					return observation, nil
+				}
+				fallback := remainingWebEndpoints(domain, shared.primaryEndpoint)
+				if len(fallback) > 0 {
+					obs, fallbackErr := provider.fetchWebWithSlot(ctx, fallback, nil, options.DNS)
+					if fallbackErr == nil {
+						return obs, nil
+					}
+					if sharedErr != nil {
+						return webInvestigationObservation{}, errors.New(strings.Join(uniqueStrings([]string{sharedErr.Error(), fallbackErr.Error()}), "; "))
+					}
+					return webInvestigationObservation{}, fallbackErr
+				}
+				return webInvestigationObservation{}, sharedErr
+			}
+		}
+	}
+	if prefetched := prefetchedWebFromContext(ctx); prefetched != nil {
+		select {
+		case <-prefetched.done:
+			return prefetched.observation, prefetched.err
+		case <-ctx.Done():
+			return webInvestigationObservation{}, ctx.Err()
+		}
+	}
+	return provider.fetchWebWithSlot(ctx, webObservationEndpoints(domain), options.HTTPClient, options.DNS)
+}
+
+func (provider *nativeInvestigationProvider) fetchWebWithSlot(ctx context.Context, endpoints []string, supplied *http.Client, dnsOptions DNSOptions) (webInvestigationObservation, error) {
+	select {
+	case provider.probeSlots <- struct{}{}:
+		defer func() { <-provider.probeSlots }()
+	case <-ctx.Done():
+		return webInvestigationObservation{}, ctx.Err()
+	}
+	return provider.fetchWebEndpoints(ctx, endpoints, supplied, dnsOptions)
+}
+
 func (provider *nativeInvestigationProvider) fetchWeb(ctx context.Context, domain string, supplied *http.Client) (webInvestigationObservation, error) {
+	return provider.fetchWebEndpoints(ctx, webObservationEndpoints(domain), supplied, DNSOptions{})
+}
+
+func (provider *nativeInvestigationProvider) fetchWebEndpoints(ctx context.Context, endpoints []string, supplied *http.Client, dnsOptions DNSOptions) (webInvestigationObservation, error) {
 	client := supplied
 	if client == nil {
-		client = provider.safeHTTPClient()
+		var transport *http.Transport
+		client, transport = safeInvestigationHTTPClientWithResolver(provider.networkPolicy, diagnosticHostResolver(provider.dns, dnsOptions))
+		defer transport.CloseIdleConnections()
 	} else {
 		copy := *client
 		if copy.Timeout == 0 || copy.Timeout > 8*time.Second {
@@ -439,7 +692,7 @@ func (provider *nativeInvestigationProvider) fetchWeb(ctx context.Context, domai
 		client = &copy
 	}
 	var failures []string
-	for _, endpoint := range []string{"https://" + domain + "/", "http://" + domain + "/"} {
+	for _, endpoint := range endpoints {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			failures = append(failures, err.Error())
@@ -450,154 +703,203 @@ func (provider *nativeInvestigationProvider) fetchWeb(ctx context.Context, domai
 		response, err := client.Do(request)
 		if err != nil {
 			failures = append(failures, err.Error())
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, maximumInvestigationBody+1))
 		_ = response.Body.Close()
 		if readErr != nil {
-			return webInvestigationObservation{}, readErr
+			failures = append(failures, readErr.Error())
+			if ctx.Err() != nil {
+				break
+			}
+			continue
 		}
-		truncated := len(body) > maximumInvestigationBody
-		if truncated {
-			body = body[:maximumInvestigationBody]
-		}
-		finalURL := endpoint
-		if response.Request != nil && response.Request.URL != nil {
-			finalURL = sanitizedObservationURL(response.Request.URL)
-		}
-		encoding := cleanHeaderValue(response.Header.Get("Content-Encoding"))
-		if response.Uncompressed && encoding == "" {
-			encoding = "gzip"
-		}
-		contentLength := response.ContentLength
-		if contentLength < 0 {
-			contentLength = 0
-		}
-		return webInvestigationObservation{
-			URL: finalURL, Status: response.StatusCode, HTTPVersion: response.Proto,
-			ContentType: cleanHeaderValue(response.Header.Get("Content-Type")), ContentEncoding: encoding,
-			ContentLength: contentLength, Headers: response.Header.Clone(), Body: body, Truncated: truncated,
-		}, nil
+		return buildWebObservation(endpoint, response, body), nil
 	}
 	return webInvestigationObservation{}, errors.New(strings.Join(uniqueStrings(failures), "; "))
 }
 
-func (provider *nativeInvestigationProvider) safeHTTPClient() *http.Client {
-	return safeInvestigationHTTPClient(provider.networkPolicy)
+func safeInvestigationHTTPClient(policy NetworkPolicy) *http.Client {
+	dialer := policyDialer{
+		Policy:      policy,
+		Timeout:     4 * time.Second,
+		Description: "diagnostic destination",
+	}
+	return newDiagnosticHTTPClientWithTransport(nil, dialer, 8*time.Second, maximumInvestigationRedirects, nil)
 }
 
-func safeInvestigationHTTPClient(policy NetworkPolicy) *http.Client {
-	transport := &http.Transport{
-		DisableKeepAlives:      true,
-		TLSHandshakeTimeout:    4 * time.Second,
-		ResponseHeaderTimeout:  5 * time.Second,
-		MaxResponseHeaderBytes: 1 << 20,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			addresses, err := permittedDiagnosticAddresses(ctx, host, policy)
-			if err != nil {
-				return nil, err
-			}
-			dialer := &net.Dialer{Timeout: 4 * time.Second}
-			var lastErr error
-			for _, candidate := range addresses {
-				connection, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.String(), port))
-				if dialErr == nil {
-					return connection, nil
-				}
-				lastErr = dialErr
-			}
-			return nil, lastErr
-		},
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+func safeInvestigationHTTPClientWithResolver(policy NetworkPolicy, resolve func(context.Context, string) ([]netip.Addr, error)) (*http.Client, *http.Transport) {
+	dialer := policyDialer{
+		Policy:      policy,
+		Timeout:     4 * time.Second,
+		Description: "diagnostic destination",
+		Resolve:     resolve,
 	}
-	client := &http.Client{Transport: transport, Timeout: 8 * time.Second}
-	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		if len(via) >= maximumInvestigationRedirects {
-			return errors.New("too many redirects")
+	transport := newDiagnosticTransport(dialer, 8*time.Second)
+	client := newDiagnosticHTTPClientWithTransport(transport, dialer, 8*time.Second, maximumInvestigationRedirects, nil)
+	return client, transport
+}
+
+type cachedCIDRRegistration struct {
+	prefixes     []netip.Prefix
+	registration RegistrationResult
+}
+
+func parseRegistrationPrefixes(cidrs []string) []netip.Prefix {
+	prefixes := make([]netip.Prefix, 0, len(cidrs))
+	for _, value := range cidrs {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err == nil && prefix.IsValid() && prefix.Bits() > 0 {
+			prefixes = append(prefixes, prefix.Masked())
 		}
-		if request.URL.Scheme != "https" && request.URL.Scheme != "http" {
-			return fmt.Errorf("unsupported redirect scheme %q", request.URL.Scheme)
-		}
-		_, err := permittedDiagnosticAddresses(request.Context(), request.URL.Hostname(), policy)
-		return err
 	}
-	return client
+	return prefixes
+}
+
+func matchCachedCIDR(cache []cachedCIDRRegistration, address string) (RegistrationResult, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(address))
+	if err != nil {
+		return RegistrationResult{}, false
+	}
+	addr = addr.Unmap()
+	bestBits := -1
+	var best RegistrationResult
+	for _, entry := range cache {
+		for _, prefix := range entry.prefixes {
+			if prefix.Contains(addr) && prefix.Bits() > bestBits {
+				bestBits = prefix.Bits()
+				best = entry.registration
+			}
+		}
+	}
+	if bestBits < 0 {
+		return RegistrationResult{}, false
+	}
+	return best, true
 }
 
 func (provider *nativeInvestigationProvider) inspectNetworks(ctx context.Context, addresses []string, dnsOptions DNSOptions, linkDefinitions []investigationLinkDefinition, template string) ([]NetworkObservation, []string) {
-	type completed struct {
-		observation NetworkObservation
-		warnings    []string
+	if len(addresses) == 0 {
+		return nil, nil
 	}
-	results := make(chan completed, len(addresses))
+	regResults := make([]*RegistrationResult, len(addresses))
+	regWarnings := make([]string, len(addresses))
+	ptrResults := make([][]string, len(addresses))
+	ptrWarnings := make([]string, len(addresses))
+	confirmed := make([]string, len(addresses))
+
+	var ipv4Indices, ipv6Indices []int
+	for index, address := range addresses {
+		if parsed, err := netip.ParseAddr(strings.TrimSpace(address)); err == nil && parsed.Is6() {
+			ipv6Indices = append(ipv6Indices, index)
+		} else {
+			ipv4Indices = append(ipv4Indices, index)
+		}
+	}
+
 	var group sync.WaitGroup
-	for _, address := range addresses {
-		address := address
+	inspectFamily := func(indices []int) {
+		if len(indices) == 0 {
+			return
+		}
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			observation := NetworkObservation{Address: address}
-			var warnings []string
-			subject := Subject{Original: address, Canonical: address, Kind: SubjectIP}
-			select {
-			case provider.registrationSlots <- struct{}{}:
-			case <-ctx.Done():
-				results <- completed{observation: observation, warnings: []string{fmt.Sprintf("IP registration %s: %v", address, ctx.Err())}}
+			var cache []cachedCIDRRegistration
+			for _, index := range indices {
+				address := addresses[index]
+				if cached, ok := matchCachedCIDR(cache, address); ok {
+					copyValue := cached
+					regResults[index] = &copyValue
+					continue
+				}
+				select {
+				case provider.registrationSlots <- struct{}{}:
+				case <-ctx.Done():
+					regWarnings[index] = fmt.Sprintf("IP registration %s: %v", address, ctx.Err())
+					continue
+				}
+				registration, err := provider.registration.Lookup(ctx, Subject{Original: address, Canonical: address, Kind: SubjectIP}, LookupOptions{})
+				<-provider.registrationSlots
+				if err != nil {
+					regWarnings[index] = fmt.Sprintf("IP registration %s: %v", address, err)
+					continue
+				}
+				copyValue := registration
+				regResults[index] = &copyValue
+				if prefixes := parseRegistrationPrefixes(registration.Object.CIDR); len(prefixes) > 0 {
+					cache = append(cache, cachedCIDRRegistration{prefixes: prefixes, registration: registration})
+				}
+			}
+		}()
+	}
+	inspectFamily(ipv4Indices)
+	inspectFamily(ipv6Indices)
+
+	for index, address := range addresses {
+		index, address := index, address
+		confirmed[index] = "unverified"
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			reverse, reverseErr := mdns.ReverseAddr(address)
+			if reverseErr != nil {
 				return
 			}
-			registration, err := provider.registration.Lookup(ctx, subject, LookupOptions{})
-			<-provider.registrationSlots
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("IP registration %s: %v", address, err))
-			} else {
-				observation.NetworkName = registration.Object.Name
-				observation.Operator = registrationOperator(registration.Object)
-				observation.Provider = canonicalNetworkProvider(observation.Operator, observation.NetworkName)
-				observation.CIDR = append([]string(nil), registration.Object.CIDR...)
-				observation.Country = registration.Object.Country
-				observation.Source = string(registration.Route.Protocol)
+			queryOptions := dnsOptions
+			queryOptions.Types = []string{"PTR"}
+			// Remote probes are scoped to the requested site. Do not disclose
+			// discovered infrastructure names to them as a side effect.
+			queryOptions.Globalping = false
+			answer, queryErr := provider.dns.Query(ctx, reverse, queryOptions)
+			if queryErr != nil {
+				ptrWarnings[index] = fmt.Sprintf("PTR %s: %v", address, queryErr)
+				return
 			}
-			reverse, reverseErr := mdns.ReverseAddr(address)
-			if reverseErr == nil {
-				queryOptions := dnsOptions
-				queryOptions.Types = []string{"PTR"}
-				// Remote probes are scoped to the requested site. Do not disclose
-				// discovered infrastructure names to them as a side effect.
-				queryOptions.Globalping = false
-				answer, queryErr := provider.dns.Query(ctx, reverse, queryOptions)
-				if queryErr != nil {
-					warnings = append(warnings, fmt.Sprintf("PTR %s: %v", address, queryErr))
-				} else {
-					for _, record := range dnsOperationRecords(answer) {
-						if record.Type == "PTR" {
-							observation.PTR = append(observation.PTR, normalizeDNSName(record.Value))
-						}
-					}
-					observation.PTR = uniqueStrings(observation.PTR)
+			var ptrs []string
+			records := dnsOperationRecords(answer)
+			owners := cnameChainOwners(records, reverse)
+			for _, record := range records {
+				if _, ok := owners[normalizeDNSName(record.Name)]; ok && record.Type == "PTR" {
+					ptrs = append(ptrs, normalizeDNSName(record.Value))
 				}
 			}
-			if !strings.EqualFold(strings.TrimSpace(template), "off") {
-				observation.Links = append(observation.Links, buildInvestigationLinks(linkDefinitions, "ip", address)...)
-				if strings.TrimSpace(template) != "" {
-					if link, customErr := resolveInvestigationLink(template, "ip", address); customErr == nil {
-						observation.Links = append(observation.Links, link)
-					}
-				}
-			}
-			results <- completed{observation: observation, warnings: warnings}
+			ptrResults[index] = uniqueStrings(ptrs)
+			confirmed[index] = provider.forwardConfirm(ctx, address, ptrResults[index], queryOptions)
 		}()
 	}
 	group.Wait()
-	close(results)
-	var observations []NetworkObservation
+
+	observations := make([]NetworkObservation, 0, len(addresses))
 	var warnings []string
-	for result := range results {
-		observations = append(observations, result.observation)
-		warnings = append(warnings, result.warnings...)
+	for index, address := range addresses {
+		observation := NetworkObservation{Address: address, PTR: ptrResults[index], FCrDNS: confirmed[index]}
+		if registration := regResults[index]; registration != nil {
+			observation.NetworkName = registration.Object.Name
+			observation.Operator = registrationOperator(registration.Object)
+			observation.Provider = canonicalNetworkProvider(observation.Operator, observation.NetworkName)
+			observation.CIDR = append([]string(nil), registration.Object.CIDR...)
+			observation.Country = registration.Object.Country
+			observation.Source = string(registration.Route.Protocol)
+		}
+		if !strings.EqualFold(strings.TrimSpace(template), "off") {
+			observation.Links = append(observation.Links, buildInvestigationLinks(linkDefinitions, "ip", address)...)
+			if strings.TrimSpace(template) != "" {
+				if link, customErr := resolveInvestigationLink(template, "ip", address); customErr == nil {
+					observation.Links = append(observation.Links, link)
+				}
+			}
+		}
+		observations = append(observations, observation)
+		if regWarnings[index] != "" {
+			warnings = append(warnings, regWarnings[index])
+		}
+		if ptrWarnings[index] != "" {
+			warnings = append(warnings, ptrWarnings[index])
+		}
 	}
 	sort.Slice(observations, func(i, j int) bool { return observations[i].Address < observations[j].Address })
 	return observations, warnings
@@ -1205,7 +1507,10 @@ func (accumulator *componentAccumulator) addDNS(domain string, records []DNSReco
 	var microsoftMailEvidence, godaddyMailEvidence []InvestigationEvidence
 	for _, record := range records {
 		name := normalizeDNSName(record.Name)
-		value := strings.Trim(strings.TrimSpace(record.Value), "\"")
+		value := strings.TrimSpace(record.Value)
+		if strings.ToUpper(record.Type) == "TXT" {
+			value = decodeTXTRData(record.Value)
+		}
 		switch strings.ToUpper(record.Type) {
 		case "NS":
 			target := dnsRecordValueTarget(record)
@@ -1278,6 +1583,15 @@ func (accumulator *componentAccumulator) addDNS(domain string, records []DNSReco
 
 func (accumulator *componentAccumulator) addNetworks(networks []NetworkObservation) {
 	for _, network := range networks {
+		if network.CloudProvider != "" {
+			source := "official-ip-range"
+			if strings.HasPrefix(network.CloudSource, "import:") {
+				source = "imported-ip-range"
+			}
+			accumulator.add(StackComponent{Category: StackHosting, Name: network.CloudProvider, Role: "IP range provider", Confidence: ConfidenceHigh, Basis: []string{source},
+				Summary:  "The web address falls in this provider's range. The registered network operator is recorded separately.",
+				Evidence: []InvestigationEvidence{{Source: source, Subject: network.Address, Field: "prefix", Value: truncateEvidence(strings.Join([]string{network.CloudPrefix, network.CloudService, network.CloudRegion, network.CloudSource}, " "))}}})
+		}
 		if network.Provider != "" {
 			value := network.Operator
 			if value == "" {
@@ -1499,13 +1813,14 @@ func confidenceRank(value Confidence) int {
 	}
 }
 
+var stackCategoryOrderMap = map[StackCategory]int{
+	StackWebApplication: 0, StackFramework: 1, StackWebServer: 2, StackEdge: 3,
+	StackHosting: 4, StackNetwork: 5, StackDNS: 6, StackMail: 7,
+	StackAnalytics: 8, StackSecurity: 9, StackOther: 10,
+}
+
 func stackCategoryOrder(value StackCategory) int {
-	order := map[StackCategory]int{
-		StackWebApplication: 0, StackFramework: 1, StackWebServer: 2, StackEdge: 3,
-		StackHosting: 4, StackNetwork: 5, StackDNS: 6, StackMail: 7,
-		StackAnalytics: 8, StackSecurity: 9, StackOther: 10,
-	}
-	if result, exists := order[value]; exists {
+	if result, exists := stackCategoryOrderMap[value]; exists {
 		return result
 	}
 	return 99
@@ -1613,6 +1928,9 @@ func (provider *nativeInvestigationProvider) validateRelated(ctx context.Context
 			defer group.Done()
 			for index := range jobs {
 				observation := &observations[index]
+				if observation.Provider == "ct" {
+					continue
+				}
 				name, err := ParseDNSName(observation.Hostname)
 				observed, observedErr := netip.ParseAddr(observation.Address)
 				if err != nil || observedErr != nil {
@@ -1689,7 +2007,9 @@ func (provider *otxEnrichmentProvider) Enrich(ctx context.Context, seed Investig
 	}
 	client := options.HTTPClient
 	if client == nil {
-		client = safeInvestigationHTTPClient(provider.networkPolicy)
+		var transport *http.Transport
+		client, transport = safeInvestigationHTTPClientWithResolver(provider.networkPolicy, nil)
+		defer transport.CloseIdleConnections()
 	}
 	limit := options.Limit
 	if limit <= 0 || limit > maximumRelatedLimit {
@@ -1901,4 +2221,166 @@ func sortRelated(values []RelatedObservation) {
 		}
 		return values[i].Hostname < values[j].Hostname
 	})
+}
+
+type SecurityTxtProfile struct {
+	URL                string    `json:"url" yaml:"url"`
+	Contact            []string  `json:"contact,omitempty" yaml:"contact,omitempty"`
+	Expires            time.Time `json:"expires" yaml:"expires"`
+	Encryption         []string  `json:"encryption,omitempty" yaml:"encryption,omitempty"`
+	Acknowledgments    []string  `json:"acknowledgments,omitempty" yaml:"acknowledgments,omitempty"`
+	PreferredLanguages []string  `json:"preferred_languages,omitempty" yaml:"preferred_languages,omitempty"`
+	Canonical          []string  `json:"canonical,omitempty" yaml:"canonical,omitempty"`
+	Policy             []string  `json:"policy,omitempty" yaml:"policy,omitempty"`
+	Hiring             []string  `json:"hiring,omitempty" yaml:"hiring,omitempty"`
+}
+
+func parseSecurityTxt(endpoint string, body []byte) *SecurityTxtProfile {
+	profile := &SecurityTxtProfile{URL: endpoint}
+	fields := map[string]*[]string{"contact": &profile.Contact, "encryption": &profile.Encryption, "acknowledgments": &profile.Acknowledgments, "canonical": &profile.Canonical, "policy": &profile.Policy, "hiring": &profile.Hiring}
+	for line := range strings.SplitSeq(string(body), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		key = strings.ToLower(strings.TrimSpace(key))
+		value = strings.TrimSpace(value)
+		if !ok || value == "" {
+			continue
+		}
+		switch key {
+		case "expires":
+			if expires, err := time.Parse(time.RFC3339, value); err == nil {
+				profile.Expires = expires
+			}
+		case "preferred-languages":
+			for _, lang := range strings.Split(value, ",") {
+				if lang = strings.TrimSpace(lang); lang != "" {
+					profile.PreferredLanguages = append(profile.PreferredLanguages, lang)
+				}
+			}
+		default:
+			if field := fields[key]; field != nil {
+				*field = append(*field, value)
+			}
+		}
+	}
+	if len(profile.Contact) == 0 && profile.Expires.IsZero() {
+		return nil
+	}
+	return profile
+}
+
+func (provider *nativeInvestigationProvider) securityTxt(ctx context.Context, domain string, options InvestigationOptions) *SecurityTxtProfile {
+	select {
+	case provider.probeSlots <- struct{}{}:
+		defer func() { <-provider.probeSlots }()
+	case <-ctx.Done():
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	for _, path := range []string{"/.well-known/security.txt", "/security.txt"} {
+		endpoint := (&url.URL{Scheme: "https", Host: domain, Path: path}).String()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil
+		}
+		response, err := boundedGET(req, provider.networkPolicy, options.HTTPClient, 6*time.Second, diagnosticHostResolver(provider.dns, options.DNS))
+		if err != nil {
+			return nil
+		}
+		if response.StatusCode == http.StatusNotFound {
+			_ = response.Body.Close()
+			continue
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return nil
+		}
+		if contentType := response.Header.Get("Content-Type"); contentType != "" {
+			if mediaType, _, err := mime.ParseMediaType(contentType); err != nil || mediaType != "text/plain" {
+				return nil
+			}
+		}
+		body, err := readLimitedBody(response.Body, 64<<10)
+		if err != nil {
+			return nil
+		}
+		if response.Request != nil && response.Request.URL != nil {
+			endpoint = response.Request.URL.String()
+		}
+		return parseSecurityTxt(endpoint, body)
+	}
+	return nil
+}
+
+func (provider *nativeInvestigationProvider) forwardConfirm(ctx context.Context, address string, ptrs []string, options DNSOptions) string {
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		return "unverified"
+	}
+	options.Globalping = false
+	options.Types = []string{"A", "AAAA"}
+	status := "unverified"
+	for _, host := range ptrs[:min(len(ptrs), 4)] {
+		name, err := ParseDNSName(host)
+		if err != nil {
+			continue
+		}
+		result, err := provider.dns.Query(ctx, name, options)
+		if err != nil {
+			continue
+		}
+		for _, candidate := range resolvedHostAddresses(result, name) {
+			if candidate == ip.Unmap() {
+				return "confirmed"
+			}
+			status = "mismatch"
+		}
+	}
+	return status
+}
+
+func (provider *nativeInvestigationProvider) applyCloudRanges(ctx context.Context, report *InvestigationReport, options InvestigationOptions) *CloudRangeStore {
+	store := options.CloudRangeStore
+	if store == nil {
+		if !options.CloudRanges {
+			return nil
+		}
+		store = NewCloudRangeStore("")
+	}
+	if options.CloudRanges && options.CloudRangesAutoRefresh {
+		opts := CloudRangeRefreshOptions{HTTPClient: options.HTTPClient, NetworkPolicy: provider.networkPolicy, MaxAge: 24 * time.Hour, Endpoints: options.CloudRangeEndpoints}
+		if err := store.Refresh(ctx, options.CloudRangeProviders, opts); err != nil {
+			report.Warnings = append(report.Warnings, err.Error())
+		}
+	}
+	for i := range report.Networks {
+		network := &report.Networks[i]
+		addr, err := netip.ParseAddr(network.Address)
+		if err != nil {
+			continue
+		}
+		match, ok := store.lookup(addr, func(m CloudRangeMatch) bool {
+			return m.ASN == "" || m.Service != "" || m.Region != ""
+		})
+		if ok {
+			network.CloudProvider, network.CloudRegion = match.Provider, match.Region
+			network.CloudPrefix, network.CloudSource = match.Prefix.String(), match.Source
+			network.CloudService = match.Service
+			if network.CloudService == "" {
+				network.CloudService = match.Provider
+			}
+		}
+	}
+	return store
+}
+
+func applyRoutes(networks []NetworkObservation, routes []RouteObservation) {
+	for i := range networks {
+		for _, route := range routes {
+			if networks[i].Address == route.Address {
+				networks[i].OriginASN, networks[i].RPKIStatus = route.OriginASN, route.RPKIStatus
+				networks[i].OriginSource = route.Source
+			}
+		}
+	}
 }

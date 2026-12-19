@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	mdns "github.com/miekg/dns"
@@ -379,4 +381,351 @@ func hasComponent(components []StackComponent, name string) bool {
 
 func mdnsReverse(address string) (string, error) {
 	return mdns.ReverseAddr(address)
+}
+
+func TestMultiStringTXTIsReconstructedBeforeProviderMatching(t *testing.T) {
+	parts := []string{"v=spf1 include:spf.protect", "ion.outlook.com include:relay-" + strings.Repeat("x", 220) + ".example ", "~all"}
+	if len(strings.Join(parts, "")) <= 255 {
+		t.Fatal("test data no longer exercises a >255-byte TXT value")
+	}
+	components := newComponentAccumulator()
+	components.addDNS("example.test", []DNSRecord{{Name: "example.test", Type: "TXT", Value: dnsRData(testTXT("example.test.", parts...))}})
+	if !hasComponent(components.values(), "Microsoft 365") {
+		t.Fatalf("split multi-string SPF provider was not reconstructed: %#v", components.values())
+	}
+}
+
+func TestNativeInvestigationProviderLazyWappalyzerInit(t *testing.T) {
+	dns := investigationDNSFixture{}
+	provider := newNativeInvestigationProvider(dns, investigationRegistrationFixture{}, NetworkPolicy{}, nil, nil, nil).(*nativeInvestigationProvider)
+	if provider.fingerprintsLoaded || provider.fingerprinter != nil {
+		t.Fatal("Wappalyzer resources were eagerly initialized during provider construction")
+	}
+	var loads atomic.Int32
+	provider.loadFingerprints = func() (*wappalyzer.Wappalyze, map[string][]string) {
+		loads.Add(1)
+		return fingerprintResources()
+	}
+	if loads.Load() != 0 {
+		t.Fatalf("loader called %d times before Investigate", loads.Load())
+	}
+	subject := Subject{Canonical: "example.test", RegistrationDomain: "example.test", Kind: SubjectRegistrableDomain}
+	options := InvestigationOptions{HTTPClient: investigationHTTPFixture(http.Header{"Server": {"nginx/1.26.3"}}, "<html><title>Lazy</title></html>")}
+	if _, err := provider.Investigate(context.Background(), subject, &DiagnosisReport{Domain: "example.test"}, options); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Investigate(context.Background(), subject, &DiagnosisReport{Domain: "example.test"}, options); err != nil {
+		t.Fatal(err)
+	}
+	if loads.Load() != 1 || !provider.fingerprintsLoaded || provider.fingerprinter == nil {
+		t.Fatalf("lazy Wappalyzer load count = %d, loaded = %v, fingerprinter = %v", loads.Load(), provider.fingerprintsLoaded, provider.fingerprinter)
+	}
+}
+
+func TestFetchWebFallsBackToWWWWhenApexFails(t *testing.T) {
+	var requested []string
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requested = append(requested, request.URL.String())
+		if request.URL.Hostname() == "example.test" {
+			return nil, errors.New("apex unreachable")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Proto:      "HTTP/1.1",
+			Header:     http.Header{"Server": {"nginx/1.26.3"}, "Content-Type": {"text/html; charset=utf-8"}},
+			Body:       io.NopCloser(strings.NewReader("<html><title>WWW Fallback</title></html>")),
+			Request:    request,
+		}, nil
+	})}
+	provider := newNativeInvestigationProvider(investigationDNSFixture{}, investigationRegistrationFixture{}, NetworkPolicy{}, nil, nil, nil)
+	report, err := provider.Investigate(
+		context.Background(),
+		Subject{Canonical: "example.test", RegistrationDomain: "example.test", Kind: SubjectRegistrableDomain},
+		&DiagnosisReport{Domain: "example.test"},
+		InvestigationOptions{HTTPClient: client},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Homepage == nil || report.Homepage.URL != "https://www.example.test/" || report.Homepage.Status != http.StatusOK {
+		t.Fatalf("www fallback homepage = %#v (requested=%v)", report.Homepage, requested)
+	}
+	if !hasComponent(report.Components, "Nginx") {
+		t.Fatalf("www fallback did not fingerprint response headers: %#v", report.Components)
+	}
+	wantPrefix := []string{"https://example.test/", "http://example.test/", "https://www.example.test/", "https://example.test/.well-known/security.txt"}
+	if len(requested) != len(wantPrefix) {
+		t.Fatalf("requested URLs = %v, want %v", requested, wantPrefix)
+	}
+	for index := range wantPrefix {
+		if requested[index] != wantPrefix[index] {
+			t.Fatalf("requested[%d] = %q, want %q", index, requested[index], wantPrefix[index])
+		}
+	}
+}
+
+type countingCIDRRegistrationFixture struct {
+	calls atomic.Int32
+}
+
+func (fixture *countingCIDRRegistrationFixture) Lookup(_ context.Context, subject Subject, _ LookupOptions) (RegistrationResult, error) {
+	fixture.calls.Add(1)
+	switch {
+	case strings.HasPrefix(subject.Canonical, "93.184.216."):
+		return RegistrationResult{
+			Route:  RouteDecision{Protocol: ProtocolRDAP},
+			Object: Object{Kind: KindIP, Name: "EXAMPLE-NET", CIDR: []string{"93.184.216.0/24"}, Entities: []Entity{{Roles: []string{"registrant"}, Name: "Example Corp"}}},
+		}, nil
+	case strings.HasPrefix(subject.Canonical, "1.1.1."):
+		return RegistrationResult{
+			Route:  RouteDecision{Protocol: ProtocolRDAP},
+			Object: Object{Kind: KindIP, Name: "APNIC-LABS", CIDR: []string{"1.1.1.0/24"}, Entities: []Entity{{Roles: []string{"registrant"}, Name: "Cloudflare"}}},
+		}, nil
+	default:
+		return RegistrationResult{
+			Route:  RouteDecision{Protocol: ProtocolRDAP},
+			Object: Object{Kind: KindIP, Name: "CF-V6", CIDR: []string{"2606:4700:4700::/48"}, Entities: []Entity{{Roles: []string{"registrant"}, Name: "Cloudflare"}}},
+		}, nil
+	}
+}
+
+func TestInspectNetworksDeduplicatesIPsWithinSameCIDR(t *testing.T) {
+	reg := &countingCIDRRegistrationFixture{}
+	provider := newNativeInvestigationProvider(investigationDNSFixture{}, reg, NetworkPolicy{}, nil, nil, nil).(*nativeInvestigationProvider)
+	addresses := []string{
+		"93.184.216.34",
+		"93.184.216.35",
+		"1.1.1.1",
+		"2606:4700:4700::1111",
+		"2606:4700:4700::1001",
+	}
+	observations, warnings := provider.inspectNetworks(context.Background(), addresses, DNSOptions{}, nil, "off")
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings = %v", warnings)
+	}
+	if reg.calls.Load() != 3 {
+		t.Fatalf("IP registration lookups = %d, want 3 (deduplicated by CIDR)", reg.calls.Load())
+	}
+	if len(observations) != len(addresses) {
+		t.Fatalf("observations = %d, want %d", len(observations), len(addresses))
+	}
+	for _, observation := range observations {
+		if observation.NetworkName == "" || observation.Provider == "" || len(observation.CIDR) == 0 {
+			t.Fatalf("deduplicated observation missing metadata: %#v", observation)
+		}
+	}
+}
+
+func TestSharedHomepageObservationReusesDiagnoseFetch(t *testing.T) {
+	shared := newSharedHomepageObservation("example.test")
+	shared.record("https://example.test/", webInvestigationObservation{
+		URL:         "https://example.test/",
+		Status:      http.StatusOK,
+		HTTPVersion: "HTTP/1.1",
+		ContentType: "text/html",
+		Headers:     http.Header{"Server": {"nginx/1.26.3"}},
+		Body:        []byte("<html><title>Shared</title></html>"),
+	}, nil)
+	provider := newNativeInvestigationProvider(investigationDNSFixture{}, investigationRegistrationFixture{}, NetworkPolicy{}, nil, nil, nil)
+	ctx := withSharedHomepage(context.Background(), shared)
+	report, err := provider.Investigate(
+		ctx,
+		Subject{Canonical: "example.test", RegistrationDomain: "example.test", Kind: SubjectRegistrableDomain},
+		&DiagnosisReport{Domain: "example.test"},
+		InvestigationOptions{DNS: DNSOptions{Resolvers: []string{"fixture"}}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Homepage == nil || report.Homepage.URL != "https://example.test/" || !hasComponent(report.Components, "Nginx") {
+		t.Fatalf("shared homepage was not reused: homepage=%#v components=%#v", report.Homepage, report.Components)
+	}
+}
+
+func TestMatchCachedCIDRPrefersMostSpecificPrefix(t *testing.T) {
+	cache := []cachedCIDRRegistration{
+		{
+			prefixes:     parseRegistrationPrefixes([]string{"93.184.0.0/16"}),
+			registration: RegistrationResult{Object: Object{Name: "BROAD-V4", CIDR: []string{"93.184.0.0/16"}}},
+		},
+		{
+			prefixes:     parseRegistrationPrefixes([]string{"93.184.216.0/24"}),
+			registration: RegistrationResult{Object: Object{Name: "SPECIFIC-V4", CIDR: []string{"93.184.216.0/24"}}},
+		},
+		{
+			prefixes:     parseRegistrationPrefixes([]string{"2606:4700::/32"}),
+			registration: RegistrationResult{Object: Object{Name: "BROAD-V6", CIDR: []string{"2606:4700::/32"}}},
+		},
+		{
+			prefixes:     parseRegistrationPrefixes([]string{"2606:4700:4700::/48"}),
+			registration: RegistrationResult{Object: Object{Name: "SPECIFIC-V6", CIDR: []string{"2606:4700:4700::/48"}}},
+		},
+	}
+
+	if got, ok := matchCachedCIDR(cache, "93.184.216.34"); !ok || got.Object.Name != "SPECIFIC-V4" {
+		t.Fatalf("IPv4 match = (%#v, %v), want SPECIFIC-V4", got, ok)
+	}
+	if got, ok := matchCachedCIDR(cache, "93.184.1.1"); !ok || got.Object.Name != "BROAD-V4" {
+		t.Fatalf("broad IPv4 match = (%#v, %v), want BROAD-V4", got, ok)
+	}
+	if got, ok := matchCachedCIDR(cache, "2606:4700:4700::1111"); !ok || got.Object.Name != "SPECIFIC-V6" {
+		t.Fatalf("IPv6 match = (%#v, %v), want SPECIFIC-V6", got, ok)
+	}
+	if got, ok := matchCachedCIDR(cache, "2606:4700:1::1"); !ok || got.Object.Name != "BROAD-V6" {
+		t.Fatalf("broad IPv6 match = (%#v, %v), want BROAD-V6", got, ok)
+	}
+	if _, ok := matchCachedCIDR(cache, "1.1.1.1"); ok {
+		t.Fatal("unrelated address unexpectedly matched cached CIDR")
+	}
+}
+
+func TestWebObservationEndpointsSkipsWWWForIPLiterals(t *testing.T) {
+	cases := []struct {
+		input string
+		want  []string
+	}{
+		{"93.184.216.34", []string{"https://93.184.216.34/", "http://93.184.216.34/"}},
+		{"2001:db8::1", []string{"https://[2001:db8::1]/", "http://[2001:db8::1]/"}},
+		{"[2001:db8::1]", []string{"https://[2001:db8::1]/", "http://[2001:db8::1]/"}},
+		{"www.example.test", []string{"https://www.example.test/", "http://www.example.test/"}},
+		{"Example.TEST.", []string{"https://example.test/", "http://example.test/", "https://www.example.test/", "http://www.example.test/"}},
+	}
+	for _, tc := range cases {
+		got := webObservationEndpoints(tc.input)
+		if len(got) != len(tc.want) {
+			t.Fatalf("webObservationEndpoints(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+		for index := range tc.want {
+			if got[index] != tc.want[index] {
+				t.Fatalf("webObservationEndpoints(%q)[%d] = %q, want %q", tc.input, index, got[index], tc.want[index])
+			}
+		}
+	}
+
+	var requested []string
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requested = append(requested, request.URL.String())
+		return nil, errors.New("unreachable")
+	})}
+	provider := newNativeInvestigationProvider(investigationDNSFixture{}, investigationRegistrationFixture{}, NetworkPolicy{}, nil, nil, nil).(*nativeInvestigationProvider)
+	_, _ = provider.fetchWeb(context.Background(), "93.184.216.34", client)
+	if len(requested) != 2 || requested[0] != "https://93.184.216.34/" || requested[1] != "http://93.184.216.34/" {
+		t.Fatalf("fetchWeb IP literal attempted unexpected URLs: %v", requested)
+	}
+}
+
+func TestSecurityTxtAndFCrDNS(t *testing.T) {
+	const ip = "93.184.216.34"
+	reverse, _ := mdns.ReverseAddr(ip)
+	dns := investigationDNSFixture{queries: map[string][]DNSRecord{
+		normalizeDNSName(reverse): {{Name: reverse, Type: "PTR", Value: "host.test."}},
+		"host.test":               {{Name: "host.test", Type: "A", Value: ip}},
+	}}
+	provider := newNativeInvestigationProvider(dns, investigationRegistrationFixture{}, NetworkPolicy{}, nil, nil, nil).(*nativeInvestigationProvider)
+	var paths []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		status, body := 200, "<html></html>"
+		switch r.URL.Path {
+		case "/.well-known/security.txt":
+			status = 404
+		case "/security.txt":
+			body = "Contact: mailto:security@example.test\r\nExpires: 2020-01-01T00:00:00Z\nPreferred-Languages: en, fr\nEncryption: key\nAcknowledgments: thanks\nCanonical: file\nPolicy: policy\nHiring: careers"
+		}
+		return &http.Response{Request: r, StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	report, err := provider.Investigate(t.Context(), Subject{Canonical: "example.test"}, rangeDiagnosis(ip), InvestigationOptions{HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := report.SecurityTxt
+	if strings.Join(paths, ",") != "/,/.well-known/security.txt,/security.txt" || profile == nil || len(profile.Contact) != 1 || len(profile.PreferredLanguages) != 2 || len(profile.Encryption)+len(profile.Acknowledgments)+len(profile.Canonical)+len(profile.Policy)+len(profile.Hiring) != 5 || !hasFinding(report.Findings, "web.security_txt.expired") {
+		t.Fatal(paths, profile)
+	}
+	if report.Networks[0].FCrDNS != "confirmed" {
+		t.Fatal(report.Networks)
+	}
+	if provider.forwardConfirm(t.Context(), "8.8.8.8", []string{"host.test"}, DNSOptions{}) != "mismatch" || provider.forwardConfirm(t.Context(), ip, nil, DNSOptions{}) != "unverified" {
+		t.Fatal("FCrDNS")
+	}
+	opts := InvestigationOptions{HTTPClient: investigationHTTPFixture(nil, "Contact: "+strings.Repeat("x", 64<<10))}
+	if provider.securityTxt(t.Context(), "example.test", opts) != nil {
+		t.Fatal("oversized file accepted")
+	}
+}
+
+func rangeDiagnosis(ip string) *DiagnosisReport {
+	return &DiagnosisReport{Domain: "example.test", DNS: &DNSOperationResult{Inventory: &DNSResult{Records: []DNSRecord{{Name: "example.test", Type: "A", Value: ip}}}}}
+}
+
+func TestSecurityTxtRedirectAndMediaType(t *testing.T) {
+	const body = "Contact: mailto:security@example.test\nExpires: 2030-04-01T00:00:00Z\nExpires: bad\nPreferred-Languages: , en, , fr,,"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/security.txt":
+			http.Redirect(w, r, "/contact.txt", http.StatusFound)
+		case "/contact.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
+			fmt.Fprint(w, body)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	provider := newNativeInvestigationProvider(investigationDNSFixture{}, investigationRegistrationFixture{}, NetworkPolicy{AllowPrivate: true}, nil, nil, nil).(*nativeInvestigationProvider)
+	profile := provider.securityTxt(t.Context(), server.Listener.Addr().String(), InvestigationOptions{HTTPClient: server.Client()})
+	if profile == nil || profile.URL != server.URL+"/contact.txt" || profile.Expires.Year() != 2030 || strings.Join(profile.PreferredLanguages, ",") != "en,fr" {
+		t.Fatal(profile)
+	}
+	html := investigationHTTPFixture(http.Header{"Content-Type": {"text/html; charset=utf-8"}}, body)
+	if profile := provider.securityTxt(t.Context(), "example.test", InvestigationOptions{HTTPClient: html}); profile != nil {
+		t.Fatalf("accepted HTML response: %+v", profile)
+	}
+}
+
+func TestInvestigationCloudRangesExplicitOnly(t *testing.T) {
+	var calls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := ""
+		if r.URL.Hostname() != "example.test" {
+			calls.Add(1)
+			body = `{"prefixes":[{"ip_prefix":"93.184.216.0/24","service":"Hosting","region":"west"}]}`
+		}
+		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	provider := newNativeInvestigationProvider(investigationDNSFixture{}, investigationRegistrationFixture{}, NetworkPolicy{}, nil, nil, nil)
+	opts := InvestigationOptions{HTTPClient: client, CloudRangeProviders: []string{"aws"}, CloudRangeEndpoints: map[string]string{"aws": "https://feed.test"}}
+	run := func() *InvestigationReport {
+		report, err := provider.Investigate(t.Context(), Subject{Canonical: "example.test"}, rangeDiagnosis("93.184.216.34"), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return report
+	}
+	if run().Networks[0].CloudProvider != "" || calls.Load() != 0 {
+		t.Fatal("default fetch")
+	}
+	opts.CloudRangesAutoRefresh = true
+	opts.CloudRangeStore = NewCloudRangeStore(t.TempDir())
+	run()
+	opts.CloudRanges = true
+	opts.CloudRangesAutoRefresh = false
+	run()
+	if calls.Load() != 0 {
+		t.Fatal("unrequested fetch")
+	}
+	opts.CloudRangesAutoRefresh = true
+	report := run()
+	run()
+	n := report.Networks[0]
+	component := homepageComponent(report.Components, "aws")
+	if calls.Load() != 1 || n.CloudRegion != "west" || n.CloudService != "Hosting" || n.CloudSource != "https://feed.test" || n.Operator != "Amazon Technologies Inc." || component == nil || component.Evidence[0].Source != "official-ip-range" {
+		t.Fatal(calls.Load(), n, component)
+	}
+	opts.CloudRanges = false
+	if run().Networks[0].CloudProvider != "aws" || calls.Load() != 1 {
+		t.Fatal("injected cache")
+	}
 }

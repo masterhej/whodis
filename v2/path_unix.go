@@ -14,6 +14,37 @@ import (
 	"golang.org/x/net/ipv6"
 )
 
+func readPathHopReply(connection *icmp.PacketConn, protocol int, echoType, replyType, expiredType icmp.Type, id, sequence int, destination net.IP) (string, bool, error) {
+	buffer := make([]byte, 1500)
+	for {
+		n, source, readErr := connection.ReadFrom(buffer)
+		if readErr != nil {
+			return "", false, readErr
+		}
+		reply, parseErr := icmp.ParseMessage(protocol, buffer[:n])
+		if parseErr != nil {
+			continue
+		}
+		sourceText := ""
+		if source != nil {
+			sourceText = source.String()
+		}
+		if reply.Type == replyType {
+			if icmpEchoMatch(reply, replyType, id, sequence) && icmpSourceMatches(source, destination) {
+				return sourceText, true, nil
+			}
+			continue
+		}
+		if reply.Type != expiredType {
+			continue
+		}
+		exceeded, ok := reply.Body.(*icmp.TimeExceeded)
+		if ok && embeddedEchoMatch(exceeded.Data, protocol, echoType, id, sequence) {
+			return sourceText, false, nil
+		}
+	}
+}
+
 func traceNetworkPath(ctx context.Context, address string, maximum int) ([]PathHop, error) {
 	ip := net.ParseIP(address)
 	if ip == nil {
@@ -31,7 +62,10 @@ func traceNetworkPath(ctx context.Context, address string, maximum int) ([]PathH
 		return nil, fmt.Errorf("network path trace requires raw ICMP permission: %w", err)
 	}
 	defer connection.Close()
+	stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stopCancellation()
 	var hops []PathHop
+	echoID := os.Getpid() & 0xffff
 	for ttl := 1; ttl <= maximum; ttl++ {
 		select {
 		case <-ctx.Done():
@@ -46,7 +80,8 @@ func traceNetworkPath(ctx context.Context, address string, maximum int) ([]PathH
 		if err != nil {
 			return hops, err
 		}
-		message := icmp.Message{Type: echoType, Body: &icmp.Echo{ID: os.Getpid() & 0xffff, Seq: nextICMPSequence(), Data: []byte("whodis-path")}}
+		echoSequence := nextICMPSequence()
+		message := icmp.Message{Type: echoType, Body: &icmp.Echo{ID: echoID, Seq: echoSequence, Data: []byte("whodis-path")}}
 		wire, marshalErr := message.Marshal(nil)
 		if marshalErr != nil {
 			return hops, marshalErr
@@ -58,35 +93,24 @@ func traceNetworkPath(ctx context.Context, address string, maximum int) ([]PathH
 		_ = connection.SetDeadline(deadline)
 		started := time.Now()
 		if _, err = connection.WriteTo(wire, destination); err != nil {
+			if ctx.Err() != nil {
+				return hops, ctx.Err()
+			}
 			hops = append(hops, PathHop{Hop: ttl, Error: err.Error()})
 			continue
 		}
-		buffer := make([]byte, 1500)
-		n, source, readErr := connection.ReadFrom(buffer)
-		hop := PathHop{Hop: ttl, Duration: time.Since(started)}
-		if source != nil {
-			hop.Address = source.String()
+		source, reached, readErr := readPathHopReply(connection, protocol, echoType, replyType, expiredType, echoID, echoSequence, ip)
+		if readErr != nil && ctx.Err() != nil {
+			return hops, ctx.Err()
 		}
+		hop := PathHop{Hop: ttl, Address: source, Duration: time.Since(started), Reached: reached}
 		if readErr != nil {
 			hop.Error = readErr.Error()
-			hops = append(hops, hop)
-			continue
-		}
-		reply, parseErr := icmp.ParseMessage(protocol, buffer[:n])
-		if parseErr != nil {
-			hop.Error = parseErr.Error()
-			hops = append(hops, hop)
-			continue
-		}
-		if reply.Type == replyType {
-			hop.Reached = true
-			hops = append(hops, hop)
-			return hops, nil
-		}
-		if reply.Type != expiredType {
-			hop.Error = fmt.Sprintf("unexpected ICMP response %v", reply.Type)
 		}
 		hops = append(hops, hop)
+		if reached {
+			return hops, nil
+		}
 	}
 	return hops, fmt.Errorf("network path did not reach %s within %d hops", address, maximum)
 }

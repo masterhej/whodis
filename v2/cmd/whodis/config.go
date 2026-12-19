@@ -3,19 +3,27 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/Alex9001/whodis/v2"
 )
 
-const formatEnvironmentVariable = "WHODIS_FORMAT"
+const (
+	formatEnvironmentVariable = "WHODIS_FORMAT"
+	defaultProgressInterval   = 100 * time.Millisecond
+)
 
 var errConfigDirectoryUnavailable = errors.New("user configuration directory unavailable")
 
@@ -27,15 +35,20 @@ func (err *savedConfigError) Error() string { return err.err.Error() }
 func (err *savedConfigError) Unwrap() error { return err.err }
 
 type cliRuntime struct {
-	stdin           io.Reader
-	getenv          func(string) string
-	userConfigDir   func() (string, error)
-	isTerminal      func(io.Writer) bool
-	stdinIsTerminal func() bool
+	stdin            io.Reader
+	getenv           func(string) string
+	userConfigDir    func() (string, error)
+	userCacheDir     func() (string, error)
+	isTerminal       func(io.Writer) bool
+	stdinIsTerminal  func() bool
+	signalContext    func(context.Context) (context.Context, context.CancelFunc)
+	newEngine        func(whodis.EngineOptions) *whodis.Engine
+	httpClient       *http.Client
+	progressInterval time.Duration
 }
 
 // userConfig contains non-secret local defaults. Empty values mean automatic
-// selection. API credentials and enrichment opt-ins are deliberately absent.
+// selection. API credentials are deliberately absent.
 type userConfig struct {
 	Format            string   `json:"format,omitempty"`
 	Color             string   `json:"color,omitempty"`
@@ -49,16 +62,46 @@ type userConfig struct {
 	InvestigationLink string   `json:"investigation_link,omitempty"`
 	RelatedLimit      int      `json:"related_limit,omitempty"`
 	OTXEndpoint       string   `json:"otx_endpoint,omitempty"`
+	CloudRanges       bool     `json:"cloud_ranges,omitempty"`
 }
 
 func defaultCLIRuntime() cliRuntime {
 	return cliRuntime{
-		stdin:           os.Stdin,
-		getenv:          os.Getenv,
-		userConfigDir:   os.UserConfigDir,
-		isTerminal:      writerIsTerminal,
-		stdinIsTerminal: standardInputIsTerminal,
+		stdin:            os.Stdin,
+		getenv:           os.Getenv,
+		userConfigDir:    os.UserConfigDir,
+		userCacheDir:     os.UserCacheDir,
+		isTerminal:       writerIsTerminal,
+		stdinIsTerminal:  standardInputIsTerminal,
+		signalContext:    defaultSignalContext,
+		newEngine:        whodis.NewEngine,
+		progressInterval: defaultProgressInterval,
 	}
+}
+
+func defaultSignalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+}
+
+func (runtime cliRuntime) commandContext() (context.Context, context.CancelFunc) {
+	if runtime.signalContext != nil {
+		return runtime.signalContext(context.Background())
+	}
+	return defaultSignalContext(context.Background())
+}
+
+func (runtime cliRuntime) engineFor(options whodis.EngineOptions) *whodis.Engine {
+	if runtime.newEngine != nil {
+		return runtime.newEngine(options)
+	}
+	return whodis.NewEngine(options)
+}
+
+func (runtime cliRuntime) effectiveProgressInterval() time.Duration {
+	if runtime.progressInterval > 0 {
+		return runtime.progressInterval
+	}
+	return defaultProgressInterval
 }
 
 func configFilePath(runtime cliRuntime) (string, error) {
@@ -173,11 +216,11 @@ func removeUserConfig(runtime cliRuntime) error {
 }
 
 func configIsEmpty(config userConfig) bool {
-	return strings.TrimSpace(config.Format) == "" && strings.TrimSpace(config.Color) == "" && config.Details == nil && len(config.DNSResolvers) == 0 && strings.TrimSpace(config.ResolverStrategy) == "" && config.DNSSEC == nil && strings.TrimSpace(config.Scrutiny) == "" && config.CheckActive == nil && len(config.ResearchLinks) == 0 && strings.TrimSpace(config.InvestigationLink) == "" && config.RelatedLimit == 0 && strings.TrimSpace(config.OTXEndpoint) == ""
+	return strings.TrimSpace(config.Format) == "" && strings.TrimSpace(config.Color) == "" && config.Details == nil && len(config.DNSResolvers) == 0 && strings.TrimSpace(config.ResolverStrategy) == "" && config.DNSSEC == nil && strings.TrimSpace(config.Scrutiny) == "" && config.CheckActive == nil && len(config.ResearchLinks) == 0 && strings.TrimSpace(config.InvestigationLink) == "" && config.RelatedLimit == 0 && strings.TrimSpace(config.OTXEndpoint) == "" && !config.CloudRanges
 }
 
 func configsEqual(left, right userConfig) bool {
-	if left.Format != right.Format || left.Color != right.Color || left.ResolverStrategy != right.ResolverStrategy || left.Scrutiny != right.Scrutiny || left.InvestigationLink != right.InvestigationLink || left.RelatedLimit != right.RelatedLimit || left.OTXEndpoint != right.OTXEndpoint || strings.Join(left.DNSResolvers, "\x00") != strings.Join(right.DNSResolvers, "\x00") || strings.Join(left.ResearchLinks, "\x00") != strings.Join(right.ResearchLinks, "\x00") {
+	if left.Format != right.Format || left.Color != right.Color || left.ResolverStrategy != right.ResolverStrategy || left.Scrutiny != right.Scrutiny || left.InvestigationLink != right.InvestigationLink || left.RelatedLimit != right.RelatedLimit || left.OTXEndpoint != right.OTXEndpoint || left.CloudRanges != right.CloudRanges || strings.Join(left.DNSResolvers, "\x00") != strings.Join(right.DNSResolvers, "\x00") || strings.Join(left.ResearchLinks, "\x00") != strings.Join(right.ResearchLinks, "\x00") {
 		return false
 	}
 	if !equalOptionalBool(left.Details, right.Details) || !equalOptionalBool(left.DNSSEC, right.DNSSEC) || !equalOptionalBool(left.CheckActive, right.CheckActive) {
@@ -278,7 +321,7 @@ func validateUserConfig(config userConfig) error {
 		}
 	}
 	if err := whodis.ValidateInvestigationOptions(whodis.InvestigationOptions{
-		RelatedLimit: config.RelatedLimit, LinkProviders: config.ResearchLinks, ExternalLinkTemplate: config.InvestigationLink, OTXEndpoint: config.OTXEndpoint,
+		RelatedLimit: config.RelatedLimit, LinkProviders: config.ResearchLinks, ExternalLinkTemplate: config.InvestigationLink, OTXEndpoint: config.OTXEndpoint, CloudRanges: config.CloudRanges,
 	}); err != nil {
 		return err
 	}
@@ -300,7 +343,7 @@ func canonicalUserConfig(config userConfig) (userConfig, error) {
 	}
 	canonical := userConfig{
 		Details: config.Details, DNSResolvers: append([]string(nil), config.DNSResolvers...), DNSSEC: config.DNSSEC, CheckActive: config.CheckActive,
-		ResearchLinks: append([]string(nil), config.ResearchLinks...), InvestigationLink: strings.TrimSpace(config.InvestigationLink), RelatedLimit: config.RelatedLimit, OTXEndpoint: strings.TrimRight(strings.TrimSpace(config.OTXEndpoint), "/"),
+		ResearchLinks: append([]string(nil), config.ResearchLinks...), InvestigationLink: strings.TrimSpace(config.InvestigationLink), RelatedLimit: config.RelatedLimit, OTXEndpoint: strings.TrimRight(strings.TrimSpace(config.OTXEndpoint), "/"), CloudRanges: config.CloudRanges,
 	}
 	if format != "auto" {
 		canonical.Format = format
@@ -433,6 +476,11 @@ func configValue(config userConfig, key string) (string, error) {
 			return "default", nil
 		}
 		return config.OTXEndpoint, nil
+	case "cloud-ranges":
+		if config.CloudRanges {
+			return "on", nil
+		}
+		return "off", nil
 	default:
 		return "", fmt.Errorf("unknown preference %q", key)
 	}
@@ -448,11 +496,7 @@ func setConfigValue(config *userConfig, key, value string) error {
 		if err != nil {
 			return err
 		}
-		if canonical == "auto" {
-			config.Format = ""
-		} else {
-			config.Format = canonical
-		}
+		config.Format = emptyForCanonicalDefault(canonical, "auto")
 		return nil
 	case "color":
 		canonical, err := parsePersistentColor(value)
@@ -588,9 +632,30 @@ func setConfigValue(config *userConfig, key, value string) error {
 		}
 		config.OTXEndpoint = value
 		return nil
+	case "cloud-ranges":
+		return setCloudRangesConfig(config, value)
 	default:
-		return fmt.Errorf("unknown preference %q; choose format, color, details, resolver, strategy, dnssec, scrutiny, check-mode, research-links, investigation-link, related-limit, or otx-endpoint", key)
+		return fmt.Errorf("unknown preference %q; choose format, color, details, resolver, strategy, dnssec, scrutiny, check-mode, research-links, investigation-link, related-limit, otx-endpoint, or cloud-ranges", key)
 	}
+}
+
+func emptyForCanonicalDefault(value, defaultValue string) string {
+	if value == defaultValue {
+		return ""
+	}
+	return value
+}
+
+func setCloudRangesConfig(config *userConfig, value string) error {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "yes":
+		config.CloudRanges = true
+	case "off", "false", "no", "default", "auto":
+		config.CloudRanges = false
+	default:
+		return fmt.Errorf("cloud-ranges must be on or off")
+	}
+	return nil
 }
 
 func unsetConfigValue(config *userConfig, key string) error {
@@ -619,8 +684,10 @@ func unsetConfigValue(config *userConfig, key string) error {
 		config.RelatedLimit = 0
 	case "otx-endpoint":
 		config.OTXEndpoint = ""
+	case "cloud-ranges":
+		config.CloudRanges = false
 	default:
-		return fmt.Errorf("unknown preference %q; choose format, color, details, resolver, strategy, dnssec, scrutiny, check-mode, research-links, investigation-link, related-limit, or otx-endpoint", key)
+		return fmt.Errorf("unknown preference %q; choose format, color, details, resolver, strategy, dnssec, scrutiny, check-mode, research-links, investigation-link, related-limit, otx-endpoint, or cloud-ranges", key)
 	}
 	return nil
 }
@@ -693,7 +760,7 @@ func runConfig(args []string, stdout, stderr io.Writer, runtime cliRuntime) int 
 		return 0
 	case "get":
 		if len(args) != 2 {
-			fmt.Fprintln(stderr, "whodis: usage: whodis config get format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint")
+			fmt.Fprintln(stderr, "whodis: usage: whodis config get format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint|cloud-ranges")
 			return 2
 		}
 		config, exists, err := loadUserConfig(runtime)
@@ -717,7 +784,7 @@ func runConfig(args []string, stdout, stderr io.Writer, runtime cliRuntime) int 
 		return 0
 	case "set":
 		if len(args) != 3 {
-			fmt.Fprintln(stderr, "whodis: usage: whodis config set format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint <value>")
+			fmt.Fprintln(stderr, "whodis: usage: whodis config set format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint|cloud-ranges <value>")
 			return 2
 		}
 		if err := setConfigValue(&userConfig{}, args[1], args[2]); err != nil {
@@ -733,7 +800,7 @@ func runConfig(args []string, stdout, stderr io.Writer, runtime cliRuntime) int 
 		return 0
 	case "unset":
 		if len(args) != 2 {
-			fmt.Fprintln(stderr, "whodis: usage: whodis config unset format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint")
+			fmt.Fprintln(stderr, "whodis: usage: whodis config unset format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint|cloud-ranges")
 			return 2
 		}
 		if err := unsetConfigValue(&userConfig{}, args[1]); err != nil {
@@ -1166,8 +1233,9 @@ func printConfigUsage(writer io.Writer) {
   whodis config set investigation-link default|off|<https-template>
   whodis config set related-limit default|1..100
   whodis config set otx-endpoint default|<https-url>
-  whodis config get format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint
-  whodis config unset format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint
+  whodis config set cloud-ranges on|off
+  whodis config get format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint|cloud-ranges
+  whodis config unset format|color|details|resolver|strategy|dnssec|scrutiny|check-mode|research-links|investigation-link|related-limit|otx-endpoint|cloud-ranges
   whodis config reset
   whodis config path
 `)

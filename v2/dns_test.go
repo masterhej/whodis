@@ -182,3 +182,34 @@ func containsDNSWarning(warnings []string, fragment string) bool {
 	}
 	return false
 }
+
+func TestDecodeTXTRDataJoinsMultiStringRecordsWithoutSeparators(t *testing.T) {
+	spfParts := []string{"v=sp", "f1 " + strings.Repeat("include:spf-"+strings.Repeat("a", 40)+".test ", 5), "ip4:192.0.2.1 ~all"}
+	dmarcParts := []string{"v=DMAR", "C1; p=reject; rua=mailto:dmarc-" + strings.Repeat("b", 220) + "@example.test;", " fo=1"}
+	txtParts := []string{"first\\\"segment ", strings.Repeat("x", 240), " second \\n \\\"quoted\\\" suffix"}
+	for _, test := range []struct {
+		name  string
+		parts []string
+	}{
+		{"spf", spfParts},
+		{"dmarc", dmarcParts},
+		{"txt", txtParts},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			presentation := dnsRData(&mdns.TXT{Txt: test.parts})
+			if !strings.Contains(presentation, `" "`) {
+				t.Fatalf("TXT presentation did not retain separate quoted strings: %q", presentation)
+			}
+			if got, want := decodeTXTRData(presentation), strings.Join(test.parts, ""); got != want {
+				t.Fatalf("decodeTXTRData() = %q, want %q", got, want)
+			}
+			if len(strings.Join(test.parts, "")) <= 255 {
+				t.Fatalf("test no longer exercises a >255-byte TXT value")
+			}
+		})
+	}
+}
+
+func testTXT(name string, parts ...string) mdns.RR {
+	return &mdns.TXT{Hdr: testHeader(name, mdns.TypeTXT), Txt: parts}
+}

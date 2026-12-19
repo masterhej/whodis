@@ -71,3 +71,63 @@ func TestParseSubjectDistinguishesASPrefixDomainsFromASNs(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSubjectUsesICANNOnlyPublicSuffix(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		operation  Operation
+		canonical  string
+		registered string
+	}{
+		{name: "github pages private suffix", input: "foo.github.io", operation: OperationRegistration, canonical: "foo.github.io", registered: "github.io"},
+		{name: "deep github pages subdomain", input: "a.b.foo.github.io", operation: OperationRegistration, canonical: "a.b.foo.github.io", registered: "github.io"},
+		{name: "github.io apex", input: "github.io", operation: OperationRegistration, canonical: "github.io", registered: "github.io"},
+		{name: "herokuapp private suffix", input: "app.herokuapp.com", operation: OperationRegistration, canonical: "app.herokuapp.com", registered: "herokuapp.com"},
+		{name: "blogspot private suffix", input: "site.blogspot.com", operation: OperationRegistration, canonical: "site.blogspot.com", registered: "blogspot.com"},
+		{name: "blogspot under multi-label ICANN TLD", input: "site.blogspot.co.uk", operation: OperationRegistration, canonical: "site.blogspot.co.uk", registered: "blogspot.co.uk"},
+		{name: "multi-label private suffix", input: "bucket.s3.amazonaws.com", operation: OperationRegistration, canonical: "bucket.s3.amazonaws.com", registered: "amazonaws.com"},
+		{name: "ICANN multi-label TLD apex", input: "example.co.uk", operation: OperationRegistration, canonical: "example.co.uk", registered: "example.co.uk"},
+		{name: "ICANN multi-label TLD subdomain", input: "www.example.co.uk", operation: OperationRegistration, canonical: "www.example.co.uk", registered: "example.co.uk"},
+		{name: "URL with private suffix", input: "https://foo.github.io/org/repo", operation: OperationInspect, canonical: "foo.github.io", registered: "github.io"},
+		{name: "unmanaged TLD", input: "www.example.test", operation: OperationRegistration, canonical: "www.example.test", registered: "example.test"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			subject, err := ParseSubject(test.input, test.operation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if subject.Canonical != test.canonical || subject.RegistrationDomain != test.registered || subject.Kind != SubjectRegistrableDomain {
+				t.Fatalf("ParseSubject(%q) = %#v, want canonical=%q registration_domain=%q", test.input, subject, test.canonical, test.registered)
+			}
+		})
+	}
+}
+
+func TestEntityTargetsAreRegistrationOnly(t *testing.T) {
+	for input, canonical := range map[string]string{
+		"abc-arin": "ABC-ARIN", "RIPE-NCC-HM-MNT": "RIPE-NCC-HM-MNT", "ORG-TEST1-RIPE": "ORG-TEST1-RIPE", "NIC-APNIC": "NIC-APNIC", "id-rcode3": "ID-RCODE3",
+	} {
+		target, err := ParseTarget(input)
+		if err != nil || target.Kind != KindEntity || target.Canonical != canonical {
+			t.Fatalf("target %s: %#v %v", input, target, err)
+		}
+		subject, err := ParseSubject(input, OperationRegistration)
+		if err != nil || subject.Kind != SubjectEntity || subjectTarget(subject) != target {
+			t.Fatalf("subject %s: %#v %v", input, subject, err)
+		}
+		dns, err := ParseSubject(input, OperationDNSQuery)
+		if err != nil || dns.Kind != SubjectDNSName {
+			t.Fatalf("DNS %s: %#v %v", input, dns, err)
+		}
+	}
+	for _, input := range []string{"foo-arin.net", "example.com-ARIN", "nice-name", "unknown-MNT", "-ARIN", "X--ARIN", "X!-RIPE", "abc-ARIN.", "AS123", "192.0.2.0/24", "2001:db8::1", "ABC-UNKNOWN", "x y-ARIN"} {
+		if target, _ := ParseTarget(input); target.Kind == KindEntity {
+			t.Errorf("unexpected entity target %q", input)
+		}
+		if subject, _ := ParseSubject(input, OperationRegistration); subject.Kind == SubjectEntity {
+			t.Errorf("unexpected entity subject %q", input)
+		}
+	}
+}

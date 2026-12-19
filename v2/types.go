@@ -16,6 +16,7 @@ const (
 	KindDomain Kind = "domain"
 	KindIP     Kind = "ip"
 	KindASN    Kind = "asn"
+	KindEntity Kind = "entity"
 )
 
 // Protocol is a registration-data transport.
@@ -68,19 +69,64 @@ type RouteDecision struct {
 
 // Event is a dated registration event such as registration or expiration.
 type Event struct {
-	Action string `json:"action" yaml:"action"`
-	Date   string `json:"date" yaml:"date"`
+	Action   string     `json:"action" yaml:"action"`
+	Date     string     `json:"date" yaml:"date"`
+	ParsedAt *time.Time `json:"parsed_at,omitempty" yaml:"parsed_at,omitempty"`
+	Source   string     `json:"source,omitempty" yaml:"source,omitempty"`
+}
+
+// PublicID links an RDAP entity to another identifier namespace.
+type PublicID struct {
+	Type       string `json:"type,omitempty" yaml:"type,omitempty"`
+	Identifier string `json:"identifier,omitempty" yaml:"identifier,omitempty"`
+}
+
+// Redaction describes a field withheld or replaced by the RDAP service.
+type Redaction struct {
+	Name     string `json:"name,omitempty" yaml:"name,omitempty"`
+	Reason   string `json:"reason,omitempty" yaml:"reason,omitempty"`
+	PrePath  string `json:"pre_path,omitempty" yaml:"pre_path,omitempty"`
+	PostPath string `json:"post_path,omitempty" yaml:"post_path,omitempty"`
+	Method   string `json:"method,omitempty" yaml:"method,omitempty"`
+}
+
+// RDAPSecureDNS preserves delegation data reported by the registry.
+type RDAPSecureDNS struct {
+	ZoneSigned       *bool        `json:"zone_signed,omitempty" yaml:"zone_signed,omitempty"`
+	DelegationSigned *bool        `json:"delegation_signed,omitempty" yaml:"delegation_signed,omitempty"`
+	MaxSigLife       *int         `json:"max_sig_life,omitempty" yaml:"max_sig_life,omitempty"`
+	DSData           []DSRecord   `json:"ds_data,omitempty" yaml:"ds_data,omitempty"`
+	KeyData          []DNSKeyData `json:"key_data,omitempty" yaml:"key_data,omitempty"`
+}
+
+// DSRecord is a delegation signer record from an RDAP response.
+type DSRecord struct {
+	KeyTag     int    `json:"key_tag" yaml:"key_tag"`
+	Algorithm  int    `json:"algorithm,omitempty" yaml:"algorithm,omitempty"`
+	DigestType int    `json:"digest_type,omitempty" yaml:"digest_type,omitempty"`
+	Digest     string `json:"digest,omitempty" yaml:"digest,omitempty"`
+}
+
+// DNSKeyData is public DNS key material from an RDAP response.
+type DNSKeyData struct {
+	Flags     int    `json:"flags,omitempty" yaml:"flags,omitempty"`
+	Protocol  int    `json:"protocol,omitempty" yaml:"protocol,omitempty"`
+	Algorithm int    `json:"algorithm,omitempty" yaml:"algorithm,omitempty"`
+	PublicKey string `json:"public_key,omitempty" yaml:"public_key,omitempty"`
 }
 
 // Entity contains public contact or organization information. Fields that are
 // redacted by a registry remain absent rather than being invented.
 type Entity struct {
-	Roles        []string `json:"roles,omitempty" yaml:"roles,omitempty"`
-	Handle       string   `json:"handle,omitempty" yaml:"handle,omitempty"`
-	Name         string   `json:"name,omitempty" yaml:"name,omitempty"`
-	Organization string   `json:"organization,omitempty" yaml:"organization,omitempty"`
-	Email        string   `json:"email,omitempty" yaml:"email,omitempty"`
-	Phone        string   `json:"phone,omitempty" yaml:"phone,omitempty"`
+	Roles        []string   `json:"roles,omitempty" yaml:"roles,omitempty"`
+	Handle       string     `json:"handle,omitempty" yaml:"handle,omitempty"`
+	Name         string     `json:"name,omitempty" yaml:"name,omitempty"`
+	Organization string     `json:"organization,omitempty" yaml:"organization,omitempty"`
+	Email        string     `json:"email,omitempty" yaml:"email,omitempty"`
+	Phone        string     `json:"phone,omitempty" yaml:"phone,omitempty"`
+	Address      []string   `json:"address,omitempty" yaml:"address,omitempty"`
+	PublicIDs    []PublicID `json:"public_ids,omitempty" yaml:"public_ids,omitempty"`
+	Entities     []Entity   `json:"entities,omitempty" yaml:"entities,omitempty"`
 }
 
 // Notice is a registry-supplied legal or service notice.
@@ -93,27 +139,31 @@ type Notice struct {
 // Object is Whodis's stable normalized registration-data model. Extras keeps
 // protocol or registry-specific values that do not fit the common fields.
 type Object struct {
-	Kind         Kind                `json:"kind" yaml:"kind"`
-	Handle       string              `json:"handle,omitempty" yaml:"handle,omitempty"`
-	Name         string              `json:"name,omitempty" yaml:"name,omitempty"`
-	UnicodeName  string              `json:"unicode_name,omitempty" yaml:"unicode_name,omitempty"`
-	Status       []string            `json:"status,omitempty" yaml:"status,omitempty"`
-	Events       []Event             `json:"events,omitempty" yaml:"events,omitempty"`
-	Nameservers  []string            `json:"nameservers,omitempty" yaml:"nameservers,omitempty"`
-	Entities     []Entity            `json:"entities,omitempty" yaml:"entities,omitempty"`
-	Registrar    string              `json:"registrar,omitempty" yaml:"registrar,omitempty"`
-	Registry     string              `json:"registry,omitempty" yaml:"registry,omitempty"`
-	DNSSEC       string              `json:"dnssec,omitempty" yaml:"dnssec,omitempty"`
-	StartAddress string              `json:"start_address,omitempty" yaml:"start_address,omitempty"`
-	EndAddress   string              `json:"end_address,omitempty" yaml:"end_address,omitempty"`
-	CIDR         []string            `json:"cidr,omitempty" yaml:"cidr,omitempty"`
-	Country      string              `json:"country,omitempty" yaml:"country,omitempty"`
-	NetworkType  string              `json:"network_type,omitempty" yaml:"network_type,omitempty"`
-	ASN          string              `json:"asn,omitempty" yaml:"asn,omitempty"`
-	ASNName      string              `json:"asn_name,omitempty" yaml:"asn_name,omitempty"`
-	ASNType      string              `json:"asn_type,omitempty" yaml:"asn_type,omitempty"`
-	Notices      []Notice            `json:"notices,omitempty" yaml:"notices,omitempty"`
-	Extras       map[string][]string `json:"extras,omitempty" yaml:"extras,omitempty"`
+	Kind            Kind                `json:"kind" yaml:"kind"`
+	Handle          string              `json:"handle,omitempty" yaml:"handle,omitempty"`
+	Name            string              `json:"name,omitempty" yaml:"name,omitempty"`
+	UnicodeName     string              `json:"unicode_name,omitempty" yaml:"unicode_name,omitempty"`
+	Status          []string            `json:"status,omitempty" yaml:"status,omitempty"`
+	Events          []Event             `json:"events,omitempty" yaml:"events,omitempty"`
+	Nameservers     []string            `json:"nameservers,omitempty" yaml:"nameservers,omitempty"`
+	Entities        []Entity            `json:"entities,omitempty" yaml:"entities,omitempty"`
+	Registrar       string              `json:"registrar,omitempty" yaml:"registrar,omitempty"`
+	RegistrarIANAID string              `json:"registrar_iana_id,omitempty" yaml:"registrar_iana_id,omitempty"`
+	Redactions      []Redaction         `json:"redactions,omitempty" yaml:"redactions,omitempty"`
+	SecureDNS       *RDAPSecureDNS      `json:"secure_dns,omitempty" yaml:"secure_dns,omitempty"`
+	ParentLinks     []string            `json:"parent_links,omitempty" yaml:"parent_links,omitempty"`
+	Registry        string              `json:"registry,omitempty" yaml:"registry,omitempty"`
+	DNSSEC          string              `json:"dnssec,omitempty" yaml:"dnssec,omitempty"`
+	StartAddress    string              `json:"start_address,omitempty" yaml:"start_address,omitempty"`
+	EndAddress      string              `json:"end_address,omitempty" yaml:"end_address,omitempty"`
+	CIDR            []string            `json:"cidr,omitempty" yaml:"cidr,omitempty"`
+	Country         string              `json:"country,omitempty" yaml:"country,omitempty"`
+	NetworkType     string              `json:"network_type,omitempty" yaml:"network_type,omitempty"`
+	ASN             string              `json:"asn,omitempty" yaml:"asn,omitempty"`
+	ASNName         string              `json:"asn_name,omitempty" yaml:"asn_name,omitempty"`
+	ASNType         string              `json:"asn_type,omitempty" yaml:"asn_type,omitempty"`
+	Notices         []Notice            `json:"notices,omitempty" yaml:"notices,omitempty"`
+	Extras          map[string][]string `json:"extras,omitempty" yaml:"extras,omitempty"`
 }
 
 // Source is one registry response used to construct a result.
@@ -121,6 +171,7 @@ type Source struct {
 	Protocol  Protocol `json:"protocol" yaml:"protocol"`
 	Endpoint  string   `json:"endpoint" yaml:"endpoint"`
 	Authority string   `json:"authority,omitempty" yaml:"authority,omitempty"`
+	Port43    string   `json:"-" yaml:"-"`
 	Raw       string   `json:"-" yaml:"-"`
 }
 

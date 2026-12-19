@@ -11,8 +11,8 @@ func runCompletion(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "whodis: usage: whodis completion bash|zsh|fish|powershell")
 		return 2
 	}
-	commands := "lookup registration inspect dns diagnose investigate check snapshot diff expires get config help completion"
-	options := "--format --dashboard --tree --geekboys --plain --json --yaml --csv --ndjson --markdown --raw --output --input --jobs --timeout --color --details --summary --force --save --label --active --passive --against --snapshot --scrutiny --policy --webhook-env --webhook-file --live --allow-snapshot-endpoints --include-ttl --server --strict --try-both --refresh --allow-private --allow-insecure-http --resolver --strategy --class --dnssec --no-dnssec --bufsize --nsid --ecs --cookie --padding --no-recursion --checking-disabled --ixfr --serial --tls --tsig-name --tsig-secret-env --tsig-secret-file --tsig-algorithm --globalping --from --limit --trace --remote --enrich --related-limit --research-links --investigation-link --otx-endpoint --help --version"
+	commands := "lookup registration inspect dns diagnose investigate pivot data explain check snapshot diff expires get config help completion"
+	options := "--format -F --fields --to --provider --why --bundle --redact --schema --cloud-ranges --no-cloud-ranges --rpki-endpoint --ct-endpoint --dashboard --tree --geekboys --plain --json --yaml --csv --ndjson --markdown --raw --output --input --jobs --timeout --color --details --summary --force --save --label --active --passive --against --snapshot --scrutiny --policy --webhook-env --webhook-file --live --allow-snapshot-endpoints --include-ttl --server --strict --try-both --refresh --allow-private --allow-insecure-http --resolver --strategy --class --dnssec --no-dnssec --bufsize --nsid --ecs --cookie --padding --no-recursion --checking-disabled --ixfr --serial --tls --tsig-name --tsig-secret-env --tsig-secret-file --tsig-algorithm --globalping --from --limit --trace --remote --enrich --related-limit --research-links --investigation-link --otx-endpoint --help --version"
 	switch strings.ToLower(args[0]) {
 	case "bash":
 		fmt.Fprintf(stdout, `_whodis_complete() {
@@ -38,7 +38,11 @@ esac
 			fmt.Fprintf(stdout, "complete -c whodis -f -a %s\n", command)
 		}
 		for _, option := range strings.Fields(options) {
-			fmt.Fprintf(stdout, "complete -c whodis -l %s\n", strings.TrimPrefix(option, "--"))
+			if strings.HasPrefix(option, "--") {
+				fmt.Fprintf(stdout, "complete -c whodis -l %s\n", strings.TrimPrefix(option, "--"))
+			} else if strings.HasPrefix(option, "-") && len(option) == 2 {
+				fmt.Fprintf(stdout, "complete -c whodis -s %s\n", strings.TrimPrefix(option, "-"))
+			}
 		}
 	case "powershell":
 		fmt.Fprintf(stdout, `Register-ArgumentCompleter -Native -CommandName whodis -ScriptBlock {

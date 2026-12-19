@@ -111,6 +111,9 @@ func batchError(err error) *BatchError {
 }
 
 func (c *Client) refreshBatchBootstrap(ctx context.Context, inputs []string, options LookupOptions) {
+	c.whoisReferrals.clear()
+	c.rwhoisNegative.clear()
+	c.ipCache.clear()
 	if options.Protocol != ProtocolAuto && options.Protocol != ProtocolRDAP {
 		return
 	}
@@ -123,7 +126,10 @@ func (c *Client) refreshBatchBootstrap(ctx context.Context, inputs []string, opt
 		needed[bootstrapKindForTarget(target)] = true
 	}
 	for kind := range needed {
-		_, _ = c.cache.registry(ctx, kind, true, c.timeout)
+		_, _ = c.cache.compiled(ctx, kind, true, c.timeout)
+	}
+	if len(needed) > 0 {
+		c.ipCache.clear()
 	}
 }
 
@@ -136,6 +142,9 @@ func bootstrapKindForTarget(target Target) bootstrapKind {
 	}
 	if target.Kind == KindASN {
 		return bootstrapASN
+	}
+	if target.Kind == KindEntity {
+		return bootstrapObjectTags
 	}
 	return bootstrapDNS
 }

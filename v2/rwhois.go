@@ -171,7 +171,8 @@ func readRWHOISLine(reader *bufio.Reader) (string, error) {
 }
 
 func rwhoisReadError(message string, err error) error {
-	if typed, ok := err.(*LookupError); ok {
+	var typed *LookupError
+	if errors.As(err, &typed) {
 		return typed
 	}
 	return lookupError(ErrorUnavailable, message, err)
@@ -340,9 +341,7 @@ func normalizeRWHOIS(target Target, response rwhoisResponse) Object {
 	for _, record := range response.Records {
 		for key, values := range record.Fields {
 			extra := record.Class + "." + key
-			for _, value := range values {
-				object.Extras[extra] = append(object.Extras[extra], value)
-			}
+			object.Extras[extra] = append(object.Extras[extra], values...)
 		}
 	}
 	for k, v := range object.Extras {
@@ -388,42 +387,98 @@ func normalizeRWHOIS(target Target, response rwhoisResponse) Object {
 }
 
 func chooseRWHOISRecord(target Target, records []rwhoisRecord) *rwhoisRecord {
-	if target.Kind == KindIP {
-		address, last, ok := targetAddressRange(target.Canonical)
-		if !ok {
-			return nil
-		}
-		bestBits := -1
-		var best *rwhoisRecord
-		for index := range records {
-			record := &records[index]
-			if record.Class != "network" && record.Class != "net" {
-				continue
-			}
-			for _, network := range allRWHOIS(*record, "ipnetwork", "ipnetworkblock", "classipnetwork", "classipnetworkblock", "cidr") {
-				prefix, err := netip.ParsePrefix(network)
-				if err == nil && prefix.Contains(address) && prefix.Contains(last) && prefix.Bits() > bestBits {
-					best, bestBits = record, prefix.Bits()
-				}
-			}
-		}
-		return best
+	switch target.Kind {
+	case KindIP:
+		return chooseRWHOISNetworkRecord(target.Canonical, records)
+	case KindDomain:
+		return chooseRWHOISDomainRecord(target.Canonical, records)
+	case KindASN:
+		return chooseRWHOISASNRecord(target.Canonical, records)
+	default:
+		return nil
 	}
-	classes := map[Kind][]string{
-		KindDomain: {"domain"},
-		KindASN:    {"asn", "autnum"},
+}
+
+func chooseRWHOISNetworkRecord(canonical string, records []rwhoisRecord) *rwhoisRecord {
+	address, last, ok := targetAddressRange(canonical)
+	if !ok {
+		return nil
 	}
-	for _, class := range classes[target.Kind] {
-		for index := range records {
-			if records[index].Class == class {
-				return &records[index]
+	bestBits := -1
+	var best *rwhoisRecord
+	for index := range records {
+		record := &records[index]
+		if record.Class != "network" && record.Class != "net" {
+			continue
+		}
+		for _, network := range allRWHOIS(*record, "ipnetwork", "ipnetworkblock", "classipnetwork", "classipnetworkblock", "cidr") {
+			prefix, err := netip.ParsePrefix(network)
+			if err == nil && prefix.Contains(address) && prefix.Contains(last) && prefix.Bits() > bestBits {
+				best, bestBits = record, prefix.Bits()
 			}
 		}
 	}
-	if len(records) > 0 {
-		return &records[0]
+	return best
+}
+
+func chooseRWHOISDomainRecord(canonical string, records []rwhoisRecord) *rwhoisRecord {
+	for index := range records {
+		record := &records[index]
+		if record.Class != "domain" {
+			continue
+		}
+		for _, value := range allRWHOIS(*record, "domainname", "domain", "name") {
+			name, err := ParseDNSName(value)
+			if err == nil && strings.EqualFold(name, canonical) {
+				return record
+			}
+		}
 	}
 	return nil
+}
+
+func chooseRWHOISASNRecord(canonical string, records []rwhoisRecord) *rwhoisRecord {
+	targetASN, err := strconv.ParseUint(canonical, 10, 32)
+	if err != nil {
+		return nil
+	}
+	for index := range records {
+		record := &records[index]
+		if record.Class != "asn" && record.Class != "autnum" {
+			continue
+		}
+		for _, value := range allRWHOIS(*record, "asn", "autnum", "number", "asnumber") {
+			if rwhoisMatchesASN(targetASN, value) {
+				return record
+			}
+		}
+	}
+	return nil
+}
+
+func rwhoisMatchesASN(targetASN uint64, value string) bool {
+	if startStr, endStr, hasRange := strings.Cut(value, "-"); hasRange {
+		start, ok1 := parseRWHOISASN(startStr)
+		end, ok2 := parseRWHOISASN(endStr)
+		return ok1 && ok2 && start <= end && start <= targetASN && targetASN <= end
+	}
+	number, ok := parseRWHOISASN(value)
+	return ok && number == targetASN
+}
+
+func parseRWHOISASN(value string) (uint64, bool) {
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 && strings.EqualFold(value[:2], "as") {
+		value = strings.TrimSpace(value[2:])
+	}
+	if value == "" {
+		return 0, false
+	}
+	number, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return number, true
 }
 
 func rwhoisEvents(record rwhoisRecord) []Event {
@@ -498,9 +553,7 @@ func firstRWHOIS(record rwhoisRecord, keys ...string) string {
 func allRWHOIS(record rwhoisRecord, keys ...string) []string {
 	var values []string
 	for _, key := range keys {
-		for _, value := range record.Fields[rwhoisKey(key)] {
-			values = append(values, value)
-		}
+		values = append(values, record.Fields[rwhoisKey(key)]...)
 	}
 	return distinctFields(values)
 }

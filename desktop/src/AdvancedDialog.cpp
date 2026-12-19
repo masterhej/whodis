@@ -1,11 +1,15 @@
 #include "AdvancedDialog.h"
 
+#include "EngineClient.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QHeaderView>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
@@ -28,6 +32,14 @@ AdvancedDialog::AdvancedDialog(QWidget *parent)
     , m_globalping(new QCheckBox(tr("Remote DNS probes via Globalping (shares the target)"), this))
     , m_trace(new QCheckBox(tr("Include a local network path trace in Diagnose"), this))
     , m_otx(new QCheckBox(tr("Use AlienVault OTX passive DNS in Investigate (shares discovered IPs)"), this))
+    , m_rpki(new QCheckBox(tr("BGP / RPKI origin & ROA validation (shares discovered IPs)"), this))
+    , m_ct(new QCheckBox(tr("Certificate Transparency history via crt.sh (shares domain)"), this))
+    , m_cloudRanges(new QCheckBox(tr("Use official cloud/CDN IP range datasets in Investigate"), this))
+    , m_cloudRefresh(new QPushButton(tr("Refresh Datasets Now"), this))
+    , m_cloudImport(new QPushButton(tr("Import File…"), this))
+    , m_cloudStatus(new QLabel(this))
+    , m_allowPrivate(new QCheckBox(tr("Allow private/internal destinations — per-run only"), this))
+    , m_allowInsecureHTTP(new QCheckBox(tr("Allow insecure HTTP RDAP — per-run only"), this))
     , m_relatedLimit(new QSpinBox(this))
     , m_researchLinksSummary(new QLabel(this))
     , m_researchLinksButton(new QPushButton(tr("Choose…"), this))
@@ -60,6 +72,22 @@ AdvancedDialog::AdvancedDialog(QWidget *parent)
     m_investigationLink->setToolTip(tr("Custom links must contain {type} and {value}. They are shown but never opened automatically."));
     m_otxEndpoint->setPlaceholderText(QStringLiteral("https://otx.alienvault.com/api/v1"));
     m_otxEndpoint->setToolTip(tr("Optional OTX-compatible API base URL. API keys are read only from WHODIS_OTX_API_KEY."));
+    m_cloudRanges->setObjectName(QStringLiteral("cloudRangesCheck"));
+    m_cloudRefresh->setObjectName(QStringLiteral("refreshCloudRangesButton"));
+    m_cloudImport->setObjectName(QStringLiteral("importCloudRangesButton"));
+    m_cloudStatus->setObjectName(QStringLiteral("cloudRangeStatusLabel"));
+    m_rpki->setObjectName(QStringLiteral("rpkiEnrichmentCheck"));
+    m_ct->setObjectName(QStringLiteral("ctEnrichmentCheck"));
+    m_otx->setObjectName(QStringLiteral("otxEnrichmentCheck"));
+    m_allowPrivate->setObjectName(QStringLiteral("allowPrivateNetworkCheck"));
+    m_allowInsecureHTTP->setObjectName(QStringLiteral("allowInsecureHTTPCheck"));
+    m_cloudRanges->setToolTip(tr("Uses only locally cached official provider datasets unless you refresh or import them manually."));
+    m_cloudRefresh->setToolTip(tr("Download the current official cloud/CDN IP range datasets now."));
+    m_cloudImport->setToolTip(tr("Import a provider dataset from a local file."));
+    m_allowPrivate->setToolTip(tr("Permits this run to contact private or internal network destinations. This choice is never saved."));
+    m_allowInsecureHTTP->setToolTip(tr("Permits insecure HTTP RDAP endpoints for this run. This choice is never saved."));
+    m_cloudStatus->setWordWrap(true);
+    setCloudRangeStatus({});
 
     auto *form = new QFormLayout;
     form->addRow(tr("Protocol:"), m_protocol);
@@ -71,6 +99,18 @@ AdvancedDialog::AdvancedDialog(QWidget *parent)
     form->addRow(QString(), m_globalping);
     form->addRow(QString(), m_trace);
     form->addRow(QString(), m_otx);
+    form->addRow(QString(), m_rpki);
+    form->addRow(QString(), m_ct);
+    auto *cloudControls = new QWidget(this);
+    auto *cloudLayout = new QHBoxLayout(cloudControls);
+    cloudLayout->setContentsMargins(0, 0, 0, 0);
+    cloudLayout->addWidget(m_cloudRanges);
+    cloudLayout->addWidget(m_cloudRefresh);
+    cloudLayout->addWidget(m_cloudImport);
+    cloudLayout->addWidget(m_cloudStatus, 1);
+    form->addRow(tr("Cloud/CDN ranges:"), cloudControls);
+    form->addRow(QString(), m_allowPrivate);
+    form->addRow(QString(), m_allowInsecureHTTP);
     form->addRow(tr("Related results:"), m_relatedLimit);
     auto *researchLinks = new QWidget(this);
     auto *researchLinksLayout = new QHBoxLayout(researchLinks);
@@ -93,6 +133,8 @@ AdvancedDialog::AdvancedDialog(QWidget *parent)
     connect(m_protocol, &QComboBox::currentIndexChanged, this, &AdvancedDialog::updateState);
     connect(m_server, &QLineEdit::textChanged, this, &AdvancedDialog::updateState);
     connect(m_researchLinksButton, &QPushButton::clicked, this, &AdvancedDialog::chooseResearchLinks);
+    connect(m_cloudRefresh, &QPushButton::clicked, this, &AdvancedDialog::refreshCloudRanges);
+    connect(m_cloudImport, &QPushButton::clicked, this, &AdvancedDialog::chooseCloudRangeImport);
     connect(m_investigationLink, &QLineEdit::textChanged, this, &AdvancedDialog::updateState);
     connect(m_otxEndpoint, &QLineEdit::textChanged, this, &AdvancedDialog::updateState);
     connect(m_buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
@@ -139,9 +181,24 @@ QJsonObject AdvancedDialog::options() const
         investigation.insert(QStringLiteral("external_link_template"), m_investigationLink->text().trimmed());
     if (!m_otxEndpoint->text().trimmed().isEmpty())
         investigation.insert(QStringLiteral("otx_endpoint"), m_otxEndpoint->text().trimmed());
+    if (m_cloudRanges->isChecked())
+        investigation.insert(QStringLiteral("cloud_ranges"), true);
+    QJsonArray enrichments;
     if (m_otx->isChecked())
-        investigation.insert(QStringLiteral("enrichments"), QJsonArray{QStringLiteral("otx")});
+        enrichments.append(QStringLiteral("otx"));
+    if (m_rpki->isChecked())
+        enrichments.append(QStringLiteral("rpki"));
+    if (m_ct->isChecked())
+        enrichments.append(QStringLiteral("ct"));
+    if (!enrichments.isEmpty())
+        investigation.insert(QStringLiteral("enrichments"), enrichments);
     result.insert(QStringLiteral("investigation"), investigation);
+    if (hasNonDefaultNetworkPolicy()) {
+        result.insert(QStringLiteral("network_policy"), QJsonObject{
+            {QStringLiteral("allow_private"), m_allowPrivate->isChecked()},
+            {QStringLiteral("allow_insecure_http"), m_allowInsecureHTTP->isChecked()},
+        });
+    }
     return result;
 }
 
@@ -151,6 +208,8 @@ QJsonObject AdvancedDialog::persistentOptions() const
     QJsonObject investigation = result.value(QStringLiteral("investigation")).toObject();
     investigation.remove(QStringLiteral("enrichments"));
     result.insert(QStringLiteral("investigation"), investigation);
+    result.remove(QStringLiteral("network_policy"));
+    result.remove(QStringLiteral("refresh_bootstrap"));
     return result;
 }
 
@@ -190,10 +249,20 @@ void AdvancedDialog::setOptions(const QJsonObject &options)
         m_researchLinks.append(QStringLiteral("core"));
     }
     m_otxEndpoint->setText(investigation.value(QStringLiteral("otx_endpoint")).toString());
-    bool otx = false;
-    for (const QJsonValue &value : investigation.value(QStringLiteral("enrichments")).toArray())
-        otx = otx || value.toString().compare(QStringLiteral("otx"), Qt::CaseInsensitive) == 0;
-    m_otx->setChecked(otx);
+    m_cloudRanges->setChecked(investigation.value(QStringLiteral("cloud_ranges")).toBool());
+    const auto usesEnrichment = [&investigation](const QString &name) {
+        for (const QJsonValue &value : investigation.value(QStringLiteral("enrichments")).toArray()) {
+            if (value.toString().compare(name, Qt::CaseInsensitive) == 0)
+                return true;
+        }
+        return false;
+    };
+    m_otx->setChecked(usesEnrichment(QStringLiteral("otx")));
+    m_rpki->setChecked(usesEnrichment(QStringLiteral("rpki")));
+    m_ct->setChecked(usesEnrichment(QStringLiteral("ct")));
+    const QJsonObject networkPolicy = options.value(QStringLiteral("network_policy")).toObject();
+    m_allowPrivate->setChecked(networkPolicy.value(QStringLiteral("allow_private")).toBool());
+    m_allowInsecureHTTP->setChecked(networkPolicy.value(QStringLiteral("allow_insecure_http")).toBool());
     m_timeout->setValue(qMax(1, options.value(QStringLiteral("timeout_ms")).toInt(15000) / 1000));
     m_refresh->setChecked(options.value(QStringLiteral("refresh_bootstrap")).toBool());
     updateState();
@@ -203,6 +272,85 @@ void AdvancedDialog::setInvestigationLinkProviders(const QJsonArray &providers)
 {
     m_investigationLinkProviders = providers;
     updateState();
+}
+
+void AdvancedDialog::setEngineClient(EngineClient *engine)
+{
+    if (m_engine)
+        disconnect(m_engine, nullptr, this, nullptr);
+    m_engine = engine;
+    if (!m_engine)
+        return;
+    connect(m_engine, &EngineClient::engineReady, this, [this](const QString &, int, const QJsonArray &) {
+        if (m_engine)
+            m_engine->requestDataStatus();
+    });
+    connect(m_engine, &EngineClient::responseReceived, this, [this](const QString &, const QString &method, const QJsonValue &result) {
+        if (!method.startsWith(QStringLiteral("data.")))
+            return;
+        const QJsonObject payload = result.toObject();
+        QStringList warnings;
+        for (const QJsonValue &warning : payload.value(QStringLiteral("warnings")).toArray())
+            warnings.append(warning.toString());
+        setCloudRangeStatus(payload.value(QStringLiteral("providers")).toArray(), warnings.join(QStringLiteral("; ")));
+    });
+    connect(m_engine, &EngineClient::requestFailed, this, [this](const QString &, const QString &method, const QString &message) {
+        if (method.startsWith(QStringLiteral("data.")))
+            setCloudRangeStatus(m_cloudProviders, message);
+    });
+    if (m_engine->isReady())
+        m_engine->requestDataStatus();
+}
+
+void AdvancedDialog::setCloudRangeStatus(const QJsonArray &providers, const QString &message)
+{
+    m_cloudProviders = providers;
+    QStringList entries;
+    for (const QJsonValue &value : providers) {
+        const QJsonObject provider = value.toObject();
+        const QString name = provider.value(QStringLiteral("provider")).toString();
+        if (!name.isEmpty())
+            entries.append(tr("%1 (%2 ranges)").arg(name).arg(provider.value(QStringLiteral("count")).toInt()));
+    }
+    QString status = entries.isEmpty()
+        ? tr("No cloud/CDN datasets loaded.")
+        : tr("Datasets: %1").arg(entries.join(QStringLiteral(", ")));
+    if (!message.isEmpty())
+        status = entries.isEmpty() ? message : message + QStringLiteral(" — ") + status;
+    m_cloudStatus->setText(status);
+    m_cloudStatus->setToolTip(status);
+}
+
+bool AdvancedDialog::hasNonDefaultNetworkPolicy() const
+{
+    return m_allowPrivate->isChecked() || m_allowInsecureHTTP->isChecked();
+}
+
+void AdvancedDialog::refreshCloudRanges()
+{
+    emit refreshCloudRangesRequested();
+    if (!m_engine || !m_engine->isReady())
+        return;
+    setCloudRangeStatus(m_cloudProviders, tr("Refreshing cloud/CDN datasets…"));
+    m_engine->requestDataRefresh({}, {});
+}
+
+void AdvancedDialog::chooseCloudRangeImport()
+{
+    const QPointer<AdvancedDialog> guard(this);
+    const QString path = QFileDialog::getOpenFileName(this, tr("Import cloud/CDN ranges"), {}, tr("All files (*)"));
+    if (!guard || path.isEmpty())
+        return;
+    bool accepted = false;
+    const QString provider = QInputDialog::getText(this, tr("Cloud/CDN provider"), tr("Provider name:"),
+                                                   QLineEdit::Normal, QStringLiteral("aws"), &accepted).trimmed();
+    if (!guard || !accepted || provider.isEmpty())
+        return;
+    emit importCloudRangesRequested(path, provider);
+    if (!m_engine || !m_engine->isReady())
+        return;
+    setCloudRangeStatus(m_cloudProviders, tr("Importing cloud/CDN dataset…"));
+    m_engine->requestDataImport(path, provider);
 }
 
 void AdvancedDialog::chooseResearchLinks()
