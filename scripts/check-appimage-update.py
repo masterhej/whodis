@@ -35,7 +35,7 @@ def digest(path, algorithm):
 def stable_channel(appimage):
     match = re.fullmatch(r'whodis-gui-[0-9]+\.[0-9]+\.[0-9]+-(x86_64|aarch64)\.AppImage', appimage.name)
     require(match is not None, 'Expected a stable whodis-gui-X.Y.Z-{x86_64,aarch64}.AppImage filename; use --expected-channel for other channels')
-    return f'gh-releases-zsync|Alex9001|whodis|latest|whodis-gui-*-{match.group(1)}.AppImage.zsync'
+    return f'gh-releases-zsync|masterhej|whodis|latest|whodis-gui-*-{match.group(1)}.AppImage.zsync'
 
 
 def verify_sidecar(appimage):

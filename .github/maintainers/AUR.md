@@ -17,7 +17,7 @@ application is MIT licensed; `packaging/aur/LICENSE` and
 ## Package contract
 
 - Maintainer: `Aleksandr Oreshkin <alex@cyberbrand.net>`
-- Upstream: `https://github.com/Alex9001/whodis`
+- Upstream: `https://github.com/masterhej/whodis`
 - AUR repositories: `whodis.git` and `whodis-gui.git`
 - AUR branch: `master`
 - Architectures: `x86_64` and `aarch64`

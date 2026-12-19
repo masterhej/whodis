@@ -21,7 +21,7 @@ Whodis requires Go 1.26 or newer. The native desktop build also needs CMake,
 Ninja, Qt 6 Core/Gui/Widgets/Test, and a C++17 compiler.
 
 ```sh
-git clone https://github.com/Alex9001/whodis.git
+git clone https://github.com/masterhej/whodis.git
 cd whodis
 go -C v2 test -race ./...
 go -C v2 vet ./...

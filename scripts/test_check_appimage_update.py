@@ -35,7 +35,7 @@ class UpdateVerificationTest(unittest.TestCase):
     def test_stable_architecture_channels(self):
         for arch in ('x86_64', 'aarch64'):
             channel = checker.stable_channel(Path(f'whodis-gui-2.5.4-{arch}.AppImage'))
-            self.assertEqual(channel, f'gh-releases-zsync|Alex9001|whodis|latest|whodis-gui-*-{arch}.AppImage.zsync')
+            self.assertEqual(channel, f'gh-releases-zsync|masterhej|whodis|latest|whodis-gui-*-{arch}.AppImage.zsync')
 
     def test_nonstable_and_legacy_names_rejected(self):
         for name in ('whodis-gui-2.5.4-rc1-x86_64.AppImage', 'whodis-gui_linux_amd64.AppImage', 'whodis-gui-2.5.4-arm64.AppImage'):

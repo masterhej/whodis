@@ -34,7 +34,7 @@ if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
     $BaseUrl = $env:WHODIS_BASE_URL
 }
 if ([string]::IsNullOrWhiteSpace($Repository)) {
-    $Repository = if ([string]::IsNullOrWhiteSpace($env:WHODIS_REPOSITORY)) { 'Alex9001/whodis' } else { $env:WHODIS_REPOSITORY }
+    $Repository = if ([string]::IsNullOrWhiteSpace($env:WHODIS_REPOSITORY)) { 'masterhej/whodis' } else { $env:WHODIS_REPOSITORY }
 }
 $BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
 

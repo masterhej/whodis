@@ -7,7 +7,7 @@ Security fixes are made against the latest released version of Whodis.
 ## Reporting a vulnerability
 
 Please use GitHub's
-[private vulnerability reporting](https://github.com/Alex9001/whodis/security/advisories/new).
+[private vulnerability reporting](https://github.com/masterhej/whodis/security/advisories/new).
 Do not open a public issue for a vulnerability that could put users at risk.
 
 Include the affected version and platform, reproduction steps, expected impact,

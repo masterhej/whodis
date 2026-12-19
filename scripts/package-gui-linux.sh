@@ -77,7 +77,7 @@ appstreamcli validate --no-net "$metadata"
 output="$output_dir/whodis-gui-${version}-${release_arch}.AppImage"
 channel=latest
 case "$version" in *-*) channel="v$version" ;; esac
-update_information="gh-releases-zsync|Alex9001|whodis|$channel|whodis-gui-*-${release_arch}.AppImage.zsync"
+update_information="gh-releases-zsync|masterhej|whodis|$channel|whodis-gui-*-${release_arch}.AppImage.zsync"
 NO_STRIP=1 LDAI_VERSION="$version" LDAI_OUTPUT="$output" LDAI_UPDATE_INFORMATION="$update_information" "$linuxdeploy" \
     --appdir "$app_dir" \
     --desktop-file "$app_dir/usr/share/applications/net.cyberbrand.whodis.desktop" \

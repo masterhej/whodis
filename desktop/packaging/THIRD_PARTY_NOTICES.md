@@ -11,7 +11,7 @@ The Arch package uses the system Qt libraries and their notices under
 `/usr/share/licenses/qt6-base`.
 
 Whodis source code and build instructions are available at
-<https://github.com/Alex9001/whodis>. Qt source code is available from
+<https://github.com/masterhej/whodis>. Qt source code is available from
 <https://download.qt.io/archive/qt/>. The packaged Qt shared libraries may be
 replaced with an interface-compatible build for debugging modifications, as
 permitted by the LGPL.

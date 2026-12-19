@@ -2,7 +2,7 @@
 
 set -eu
 
-REPOSITORY=${WHODIS_REPOSITORY:-Alex9001/whodis}
+REPOSITORY=${WHODIS_REPOSITORY:-masterhej/whodis}
 RELEASE_VERSION=${WHODIS_VERSION:-latest}
 INSTALL_DIR=${BINDIR:-/usr/local/bin}
 BASE_URL=${WHODIS_BASE_URL:-}
@@ -18,7 +18,7 @@ Options:
   --bin-dir DIRECTORY Installation directory (default: /usr/local/bin)
   --base-url URL      Download from URL instead of GitHub Releases
   --repository OWNER/REPO
-                      GitHub repository (default: Alex9001/whodis)
+                      GitHub repository (default: masterhej/whodis)
   -h, --help          Show this help
 
 The same settings can be supplied through WHODIS_VERSION, BINDIR,
