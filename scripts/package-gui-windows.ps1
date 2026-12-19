@@ -29,14 +29,20 @@ if (!(Test-Path -LiteralPath $gitBash -PathType Leaf)) { throw "Git Bash missing
 
 function Write-UninstallManifest($Payload, $Manifest) {
     foreach ($name in 'python.exe', 'python3.exe', 'py.exe') {
-        $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue
-        if (!$command) { continue }
-        $prefix = @()
-        if ($name -eq 'py.exe') { $prefix = @('-3') }
-        & $command.Source @prefix -c 'import sys; sys.exit(sys.version_info < (3, 9))'
-        if ($LASTEXITCODE -ne 0) { continue }
-        Invoke-Checked $command.Source ($prefix + @("$PSScriptRoot/nsis-manifest.py", $Payload, $Manifest))
-        return
+        $commands = @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)
+        foreach ($command in $commands) {
+            if (!$command -or !$command.Source) { continue }
+            $prefix = @()
+            if ($name -eq 'py.exe') { $prefix = @('-3') }
+            try {
+                & $command.Source @prefix -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>$null
+                if ($LASTEXITCODE -ne 0) { continue }
+            } catch {
+                continue
+            }
+            Invoke-Checked $command.Source ($prefix + @("$PSScriptRoot/nsis-manifest.py", $Payload, $Manifest))
+            return
+        }
     }
     throw 'Generating the NSIS manifest requires Python 3.9 or later.'
 }

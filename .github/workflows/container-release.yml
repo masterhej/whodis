@@ -86,9 +86,9 @@ jobs:
             and ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length) == 2
           '
           for arch in amd64 arm64; do
-            version="$(docker run --rm --pull=always --platform "linux/$arch" "$ref" --version)"
-            test "$version" = "whodis $VERSION"
-            printf 'linux/%s: %s\n' "$arch" "$version"
+            actual_version="$(docker run --rm --pull=always --platform "linux/$arch" "$ref" --version)"
+            test "$actual_version" = "whodis $VERSION"
+            printf 'linux/%s: %s\n' "$arch" "$actual_version"
           done
 
       - name: Publish version and promote verified aliases
