@@ -473,3 +473,288 @@ func TestWHOISRPSLBlocks(t *testing.T) {
 		t.Fatalf("aut-num: %#v", as)
 	}
 }
+
+func startSingleResponseWHOISServer(t *testing.T, response string) (string, <-chan struct{}) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer listener.Close()
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 256)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte(response))
+	}()
+	return listener.Addr().String(), done
+}
+
+func closedLoopbackAddress(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+	return addr
+}
+
+func findRegistrarEntityWithAbuse(entities []Entity) (Entity, Entity, bool) {
+	for _, entity := range entities {
+		if !hasRole(entity.Roles, "registrar") {
+			continue
+		}
+		for _, nested := range entity.Entities {
+			if hasRole(nested.Roles, "abuse") {
+				return entity, nested, true
+			}
+		}
+	}
+	return Entity{}, Entity{}, false
+}
+
+func TestWHOISReferralFallbackPreservesRegistryData(t *testing.T) {
+	registryPayload := func(referral string) string {
+		return "Domain Name: EXAMPLE.COM\r\n" +
+			"Registrar WHOIS Server: " + referral + "\r\n" +
+			"Registrar: Example Registrar, Inc.\r\n" +
+			"Registrar IANA ID: 1234\r\n" +
+			"Registrar Abuse Contact Email: abuse@registrar.example\r\n" +
+			"Registrar Abuse Contact Phone: +1.5550100\r\n" +
+			"Creation Date: 2020-01-02T03:04:05Z\r\n" +
+			"Name Server: NS1.EXAMPLE.COM\r\n"
+	}
+
+	assertFallbackObject := func(t *testing.T, object Object, expectedReferral string) {
+		t.Helper()
+		if object.Name != "EXAMPLE.COM" || object.Registrar != "Example Registrar, Inc." || object.RegistrarIANAID != "1234" {
+			t.Fatalf("unexpected fallback object fields: %#v", object)
+		}
+		if len(object.Nameservers) != 1 || object.Nameservers[0] != "NS1.EXAMPLE.COM" {
+			t.Fatalf("nameservers = %#v, want [NS1.EXAMPLE.COM]", object.Nameservers)
+		}
+		if len(object.Events) != 1 || object.Events[0].Action != "registration" {
+			t.Fatalf("events = %#v, want registration event", object.Events)
+		}
+		registrar, abuse, ok := findRegistrarEntityWithAbuse(object.Entities)
+		if !ok {
+			t.Fatalf("missing registrar entity with nested abuse contact: %#v", object.Entities)
+		}
+		if registrar.Handle != "1234" || registrar.Name != "Example Registrar, Inc." {
+			t.Fatalf("registrar entity = %#v", registrar)
+		}
+		if len(registrar.PublicIDs) != 1 || registrar.PublicIDs[0].Type != "IANA Registrar ID" || registrar.PublicIDs[0].Identifier != "1234" {
+			t.Fatalf("registrar public IDs = %#v", registrar.PublicIDs)
+		}
+		if abuse.Email != "abuse@registrar.example" || abuse.Phone != "+1.5550100" {
+			t.Fatalf("nested abuse entity = %#v", abuse)
+		}
+		foundNotice := false
+		for _, notice := range object.Notices {
+			if notice.Title == "WHOIS referral fallback" && len(notice.Description) > 0 && strings.Contains(notice.Description[0], expectedReferral) {
+				foundNotice = true
+				break
+			}
+		}
+		if !foundNotice {
+			t.Fatalf("notices = %#v, want WHOIS referral fallback referencing %s", object.Notices, expectedReferral)
+		}
+	}
+
+	t.Run("unreachable referral", func(t *testing.T) {
+		unreachable := closedLoopbackAddress(t)
+		registryAddr, done := startSingleResponseWHOISServer(t, registryPayload(unreachable))
+		adapter := whoisAdapter{client: &Client{timeout: 2 * time.Second, networkPolicy: NetworkPolicy{AllowPrivate: true}}}
+		object, sources, err := adapter.Lookup(
+			context.Background(),
+			Target{Kind: KindDomain, Canonical: "example.com"},
+			RouteDecision{Protocol: ProtocolWHOIS, Endpoint: registryAddr, DiscoverySource: "command line"},
+		)
+		if err != nil {
+			t.Fatalf("Lookup() error = %v", err)
+		}
+		if len(sources) != 1 || sources[0].Endpoint != registryAddr {
+			t.Fatalf("sources = %#v, want 1 registry source", sources)
+		}
+		assertFallbackObject(t, object, unreachable)
+		<-done
+	})
+
+	t.Run("policy-blocked referral", func(t *testing.T) {
+		blockedReferral := "127.0.0.1:43"
+		registryAddr, done := startSingleResponseWHOISServer(t, registryPayload(blockedReferral))
+		adapter := whoisAdapter{client: &Client{timeout: 2 * time.Second, networkPolicy: NetworkPolicy{AllowPrivate: false}}}
+		object, sources, err := adapter.Lookup(
+			context.Background(),
+			Target{Kind: KindDomain, Canonical: "example.com"},
+			RouteDecision{Protocol: ProtocolWHOIS, Endpoint: registryAddr, DiscoverySource: "command line"},
+		)
+		if err != nil {
+			t.Fatalf("Lookup() error = %v", err)
+		}
+		if len(sources) != 1 {
+			t.Fatalf("sources = %#v, want 1 registry source", sources)
+		}
+		assertFallbackObject(t, object, blockedReferral)
+		<-done
+	})
+
+	t.Run("not-found referral", func(t *testing.T) {
+		registrarAddr, registrarDone := startSingleResponseWHOISServer(t, "No match for \"EXAMPLE.COM\".\r\n")
+		registryAddr, registryDone := startSingleResponseWHOISServer(t, registryPayload(registrarAddr))
+		adapter := whoisAdapter{client: &Client{timeout: 2 * time.Second, networkPolicy: NetworkPolicy{AllowPrivate: true}}}
+		object, sources, err := adapter.Lookup(
+			context.Background(),
+			Target{Kind: KindDomain, Canonical: "example.com"},
+			RouteDecision{Protocol: ProtocolWHOIS, Endpoint: registryAddr, DiscoverySource: "command line"},
+		)
+		if err != nil {
+			t.Fatalf("Lookup() error = %v", err)
+		}
+		if len(sources) != 2 {
+			t.Fatalf("sources = %#v, want 2 sources", sources)
+		}
+		assertFallbackObject(t, object, registrarAddr)
+		<-registryDone
+		<-registrarDone
+	})
+}
+
+func TestWHOISMultiHopMergesRegistryAndRegistrarFields(t *testing.T) {
+	registrarAddr, registrarDone := startSingleResponseWHOISServer(t,
+		"Domain Name: example.com\r\n"+
+			"Registrar: Example Registrar, Inc.\r\n"+
+			"Registrant Organization: Example Holdings LLC\r\n"+
+			"Name Server: NS1.EXAMPLE.COM\r\n"+
+			"Name Server: NS2.EXAMPLE.COM\r\n"+
+			"Domain Status: clientTransferProhibited\r\n",
+	)
+	registryAddr, registryDone := startSingleResponseWHOISServer(t,
+		"Domain Name: EXAMPLE.COM\r\n"+
+			"Registrar WHOIS Server: "+registrarAddr+"\r\n"+
+			"Registrar: Example Registrar\r\n"+
+			"Registrar IANA ID: 1234\r\n"+
+			"Registrar Abuse Contact Email: abuse@registrar.example\r\n"+
+			"Registrar Abuse Contact Phone: +1.5550100\r\n"+
+			"Creation Date: 2020-01-02T03:04:05Z\r\n"+
+			"Name Server: NS1.EXAMPLE.COM\r\n",
+	)
+
+	adapter := whoisAdapter{client: &Client{timeout: 2 * time.Second, networkPolicy: NetworkPolicy{AllowPrivate: true}}}
+	object, sources, err := adapter.Lookup(
+		context.Background(),
+		Target{Kind: KindDomain, Canonical: "example.com"},
+		RouteDecision{Protocol: ProtocolWHOIS, Endpoint: registryAddr, DiscoverySource: "command line"},
+	)
+	if err != nil {
+		t.Fatalf("Lookup() error = %v", err)
+	}
+	if len(sources) != 2 {
+		t.Fatalf("sources = %#v, want 2 hops", sources)
+	}
+	if object.Registrar != "Example Registrar, Inc." || object.RegistrarIANAID != "1234" {
+		t.Fatalf("merged registrar fields = (%q, %q)", object.Registrar, object.RegistrarIANAID)
+	}
+	if len(object.Nameservers) != 2 {
+		t.Fatalf("nameservers = %#v, want 2 merged nameservers", object.Nameservers)
+	}
+	if len(object.Events) != 1 || object.Events[0].Action != "registration" {
+		t.Fatalf("events = %#v, want registry creation date preserved", object.Events)
+	}
+	if len(object.Notices) != 0 {
+		t.Fatalf("notices = %#v, want none on successful referral", object.Notices)
+	}
+	foundRegistrant := false
+	for _, entity := range object.Entities {
+		if hasRole(entity.Roles, "registrant") && entity.Organization == "Example Holdings LLC" {
+			foundRegistrant = true
+			break
+		}
+	}
+	if !foundRegistrant {
+		t.Fatalf("missing hop 1 registrant entity: %#v", object.Entities)
+	}
+	registrar, abuse, ok := findRegistrarEntityWithAbuse(object.Entities)
+	if !ok || registrar.Handle != "1234" || abuse.Email != "abuse@registrar.example" || abuse.Phone != "+1.5550100" {
+		t.Fatalf("missing merged registry abuse contact: registrar=%#v abuse=%#v all=%#v", registrar, abuse, object.Entities)
+	}
+	<-registryDone
+	<-registrarDone
+}
+
+func TestWHOISThinReferralStubReturnsErrorWhenHopFails(t *testing.T) {
+	for _, target := range []Target{
+		{Kind: KindDomain, Canonical: "example.com"},
+		{Kind: KindASN, Canonical: "64500"},
+	} {
+		t.Run(string(target.Kind), func(t *testing.T) {
+			unreachable := closedLoopbackAddress(t)
+			stubAddr, done := startSingleResponseWHOISServer(t, "% IANA WHOIS server\r\nrefer: "+unreachable+"\r\n")
+			adapter := whoisAdapter{client: &Client{timeout: 2 * time.Second, networkPolicy: NetworkPolicy{AllowPrivate: true}}}
+			_, _, err := adapter.Lookup(
+				context.Background(),
+				target,
+				RouteDecision{Protocol: ProtocolWHOIS, Endpoint: stubAddr, DiscoverySource: "command line"},
+			)
+			if err == nil {
+				t.Fatalf("thin referral stub for %s succeeded despite failing hop 1", target.Kind)
+			}
+			<-done
+		})
+	}
+}
+
+func TestWHOISOrgAbuseEmailExtractionAndDeduplication(t *testing.T) {
+	arinDoc := parseWHOIS(
+		"NetRange: 192.0.2.0 - 192.0.2.255\n" +
+			"NetName: EXAMPLE-NET\n" +
+			"OrgAbuseHandle: ABUSE1-ARIN\n" +
+			"OrgAbuseName: Example Abuse Desk\n" +
+			"OrgAbusePhone: +1-555-0199\n" +
+			"OrgAbuseEmail: abuse@arin.example\n",
+	)
+	arinObj := normalizeWHOIS(Target{Kind: KindIP, Canonical: "192.0.2.10"}, arinDoc)
+	if len(arinObj.Entities) != 1 {
+		t.Fatalf("ARIN entities = %#v, want 1 abuse entity", arinObj.Entities)
+	}
+	abuse := arinObj.Entities[0]
+	if !hasRole(abuse.Roles, "abuse") || abuse.Email != "abuse@arin.example" || abuse.Phone != "+1-555-0199" || abuse.Handle != "ABUSE1-ARIN" || abuse.Name != "Example Abuse Desk" {
+		t.Fatalf("ARIN abuse entity = %#v", abuse)
+	}
+
+	spacedDoc := parseWHOIS("Org Abuse Email: noc-abuse@rir.example\nOrg Abuse Phone: +1-555-0144\n")
+	spacedObj := normalizeWHOIS(Target{Kind: KindIP, Canonical: "192.0.2.10"}, spacedDoc)
+	if len(spacedObj.Entities) != 1 || !hasRole(spacedObj.Entities[0].Roles, "abuse") || spacedObj.Entities[0].Email != "noc-abuse@rir.example" || spacedObj.Entities[0].Phone != "+1-555-0144" {
+		t.Fatalf("spaced org abuse entity = %#v", spacedObj.Entities)
+	}
+
+	dedupDoc := parseWHOIS(
+		"abuse-mailbox: abuse@example.test\n" +
+			"OrgAbuseHandle: ABUSE1-ARIN\n" +
+			"OrgAbuseName: Example Abuse Desk\n" +
+			"OrgAbuseEmail: ABUSE@EXAMPLE.TEST\n" +
+			"OrgAbuseEmail: secops@example.test\n" +
+			"OrgAbusePhone: +1-555-0199\n",
+	)
+	dedupObj := normalizeWHOIS(Target{Kind: KindIP, Canonical: "192.0.2.10"}, dedupDoc)
+	if len(dedupObj.Entities) != 2 {
+		t.Fatalf("deduplicated abuse entities = %#v, want 2", dedupObj.Entities)
+	}
+	first := dedupObj.Entities[0]
+	if first.Email != "abuse@example.test" || first.Phone != "+1-555-0199" || first.Handle != "ABUSE1-ARIN" || first.Name != "Example Abuse Desk" {
+		t.Fatalf("first deduplicated abuse entity = %#v", first)
+	}
+	second := dedupObj.Entities[1]
+	if second.Email != "secops@example.test" || second.Handle != "" || second.Phone != "" || second.Name != "" {
+		t.Fatalf("second deduplicated abuse entity = %#v", second)
+	}
+}

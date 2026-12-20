@@ -205,25 +205,45 @@ func (a whoisAdapter) Lookup(ctx context.Context, target Target, route RouteDeci
 	endpoint := route.Endpoint
 	seen := map[string]bool{}
 	var sources []Source
-	var document whoisDocument
+	var accumulated Object
+	hasSubstantive := false
+	onFailure := func(err error) (Object, []Source, error) {
+		if !hasSubstantive {
+			return Object{}, sources, err
+		}
+		accumulated.Notices = append(accumulated.Notices, Notice{
+			Title: "WHOIS referral fallback",
+			Description: []string{
+				fmt.Sprintf("Skipped WHOIS referral to %s (%v). Returning the parent registration data.", endpoint, err),
+			},
+		})
+		return accumulated, sources, nil
+	}
 	for hop := 0; hop < 4; hop++ {
 		automatic := route.DiscoverySource != "command line" || hop > 0
 		if seen[strings.ToLower(endpoint)] {
-			return Object{}, sources, lookupError(ErrorProtocol, "WHOIS referral loop detected", nil)
+			return onFailure(lookupError(ErrorProtocol, "WHOIS referral loop detected", nil))
 		}
 		seen[strings.ToLower(endpoint)] = true
 		raw, err := a.query(ctx, endpoint, whoisQueryForServer(target, endpoint), automatic)
 		if err != nil {
-			return Object{}, sources, err
+			return onFailure(err)
 		}
-		document = parseWHOIS(raw)
+		document := parseWHOIS(raw)
 		sources = append(sources, Source{Protocol: ProtocolWHOIS, Endpoint: endpoint, Authority: endpoint, Raw: document.Raw})
 		if document.Err != nil {
-			return Object{}, sources, document.Err
+			return onFailure(document.Err)
 		}
 		if whoisDocumentNotFound(document) {
-			return Object{}, sources, lookupError(ErrorNotFound, "registration object was not found by WHOIS authority", nil)
+			return onFailure(lookupError(ErrorNotFound, "registration object was not found by WHOIS authority", nil))
 		}
+		current := normalizeWHOIS(target, document)
+		if hop == 0 {
+			accumulated = current
+		} else {
+			accumulated = mergeObjects(current, accumulated)
+		}
+		hasSubstantive = hasSubstantive || hasSubstantiveWHOISObject(accumulated) || hasPositiveWHOISFields(document)
 		if rwhois := rwhoisReferral(document); rwhois != "" {
 			route := RouteDecision{Protocol: ProtocolRWHOIS, Endpoint: rwhois, DiscoverySource: "WHOIS RWhois referral", Reason: "authoritative WHOIS service delegated the registration object"}
 			object, rwhoisSources, err := a.client.lookupWithRoute(ctx, target, route)
@@ -231,15 +251,23 @@ func (a whoisAdapter) Lookup(ctx context.Context, target Target, route RouteDeci
 				return Object{}, append(sources, rwhoisSources...), err
 			}
 			sources = append(sources, rwhoisSources...)
-			return mergeObjects(object, normalizeWHOIS(target, document)), sources, nil
+			return mergeObjects(object, accumulated), sources, nil
 		}
 		referral := whoisReferral(document)
 		if referral == "" || strings.EqualFold(referral, endpoint) {
-			return normalizeWHOIS(target, document), sources, nil
+			return accumulated, sources, nil
 		}
 		endpoint = referral
 	}
-	return normalizeWHOIS(target, document), sources, nil
+	return accumulated, sources, nil
+}
+
+func hasSubstantiveWHOISObject(object Object) bool {
+	// For ASN queries normalizeWHOIS sets ASN from the query even on a bare referral.
+	return object.Name != "" || object.Handle != "" || object.Registrar != "" ||
+		object.RegistrarIANAID != "" || object.StartAddress != "" || object.EndAddress != "" ||
+		(object.Kind != KindASN && object.ASN != "") || len(object.CIDR) > 0 ||
+		len(object.Nameservers) > 0 || len(object.Entities) > 0 || len(object.Events) > 0
 }
 
 func (a whoisAdapter) query(ctx context.Context, endpoint, query string, automatic bool) (string, error) {
@@ -751,6 +779,7 @@ func normalizeWHOIS(target Target, document whoisDocument) Object {
 	case KindDomain:
 		object.Name = firstField(document, "domain name", "domain", "domainname")
 		object.Registrar = firstField(document, "registrar", "sponsoring registrar")
+		object.RegistrarIANAID = firstField(document, "registrar iana id", "iana id")
 		object.Registry = firstField(document, "registry")
 		object.DNSSEC = firstField(document, "dnssec")
 		object.Status = allFields(document, "domain status", "status")
@@ -814,20 +843,76 @@ func whoisEntities(document whoisDocument) []Entity {
 		{"registrant", "registrant"}, {"administrative", "admin"}, {"technical", "tech"}, {"abuse", "abuse"},
 	}
 	var entities []Entity
+	abuseByEmail := make(map[string]int)
+	addAbuse := func(contact Entity) {
+		if contact.Email != "" {
+			key := strings.ToLower(contact.Email)
+			if index, found := abuseByEmail[key]; found {
+				existing := &entities[index]
+				existing.Handle = firstNonEmpty(existing.Handle, contact.Handle)
+				existing.Name = firstNonEmpty(existing.Name, contact.Name)
+				existing.Phone = firstNonEmpty(existing.Phone, contact.Phone)
+				return
+			}
+			abuseByEmail[key] = len(entities)
+		}
+		contact.Roles = []string{"abuse"}
+		entities = append(entities, contact)
+	}
 	for _, item := range roles {
 		name := firstField(document, item.prefix+" name", item.prefix+"name")
 		organization := firstField(document, item.prefix+" organization", item.prefix+"org", item.prefix+"organization")
 		email := firstField(document, item.prefix+" email", item.prefix+"email")
 		phone := firstField(document, item.prefix+" phone", item.prefix+"phone")
 		if name != "" || organization != "" || email != "" || phone != "" {
-			entities = append(entities, Entity{Roles: []string{item.role}, Name: name, Organization: organization, Email: email, Phone: phone})
+			entity := Entity{Name: name, Organization: organization, Email: email, Phone: phone}
+			if item.role == "abuse" {
+				addAbuse(entity)
+			} else {
+				entity.Roles = []string{item.role}
+				entities = append(entities, entity)
+			}
 		}
 	}
 	for _, email := range allFields(document, "abuse-mailbox") {
-		entities = append(entities, Entity{Roles: []string{"abuse"}, Email: email})
+		addAbuse(Entity{Email: email})
 	}
-	if registrar := firstField(document, "registrar"); registrar != "" {
-		entities = append(entities, Entity{Roles: []string{"registrar"}, Name: registrar})
+	// compactKey also matches the unspaced ARIN field names.
+	org := Entity{
+		Handle: firstField(document, "org abuse handle"),
+		Name:   firstField(document, "org abuse name"),
+		Phone:  firstField(document, "org abuse phone"),
+	}
+	if emails := allFields(document, "org abuse email"); len(emails) > 0 {
+		org.Email = emails[0]
+		addAbuse(org)
+		for _, email := range emails[1:] {
+			addAbuse(Entity{Email: email})
+		}
+	} else if org.Phone != "" {
+		addAbuse(org)
+	}
+	registrar := firstField(document, "registrar", "sponsoring registrar")
+	registrarIANAID := firstField(document, "registrar iana id", "iana id")
+	registrarAbuseEmail := firstField(document, "registrar abuse contact email")
+	registrarAbusePhone := firstField(document, "registrar abuse contact phone")
+	if registrar != "" || registrarIANAID != "" || registrarAbuseEmail != "" || registrarAbusePhone != "" {
+		registrarEntity := Entity{
+			Roles:  []string{"registrar"},
+			Handle: registrarIANAID,
+			Name:   registrar,
+		}
+		if registrarIANAID != "" {
+			registrarEntity.PublicIDs = []PublicID{{Type: "IANA Registrar ID", Identifier: registrarIANAID}}
+		}
+		if registrarAbuseEmail != "" || registrarAbusePhone != "" {
+			registrarEntity.Entities = []Entity{{
+				Roles: []string{"abuse"},
+				Email: registrarAbuseEmail,
+				Phone: registrarAbusePhone,
+			}}
+		}
+		entities = append(entities, registrarEntity)
 	}
 	return entities
 }

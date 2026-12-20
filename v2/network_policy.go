@@ -72,14 +72,25 @@ func permittedNetworkAddressesWithResolver(ctx context.Context, host string, pol
 	if len(addresses) == 0 {
 		return nil, lookupError(ErrorUnavailable, description+" has no addresses", nil)
 	}
-	if !policy.AllowPrivate {
-		for _, address := range addresses {
-			if !publicNetworkAddress(address) {
-				return nil, lookupError(ErrorProtocol, fmt.Sprintf("%s resolved to non-public address %s and was blocked", description, address), errPrivateNetworkDestination)
+	permitted := make([]netip.Addr, 0, len(addresses))
+	for _, address := range addresses {
+		// Ignore DNS64 synthesis only for public IPv4 destinations. Never
+		// dial the synthesized address or infer a dial target from it.
+		if nat64WellKnownPrefix.Contains(address.WithZone("")) {
+			raw := address.As16()
+			if address.Zone() == "" && publicNetworkAddress(netip.AddrFrom4([4]byte(raw[12:]))) {
+				continue
 			}
+		} else if policy.AllowPrivate || publicNetworkAddress(address) {
+			permitted = append(permitted, address)
+			continue
 		}
+		return nil, lookupError(ErrorProtocol, fmt.Sprintf("%s resolved to non-public address %s and was blocked", description, address), errPrivateNetworkDestination)
 	}
-	return addresses, nil
+	if len(permitted) == 0 {
+		return nil, lookupError(ErrorProtocol, description+" resolved only to NAT64 addresses and was blocked", errPrivateNetworkDestination)
+	}
+	return permitted, nil
 }
 
 func diagnosticDestinationBlocked(err error) bool {
@@ -291,8 +302,10 @@ func dialAutomaticContext(ctx context.Context, network, address string, timeout 
 
 func (policy NetworkPolicy) permitsNameserver(value string) bool {
 	address, err := netip.ParseAddr(value)
-	return err == nil && (policy.AllowPrivate || publicNetworkAddress(address))
+	return err == nil && !nat64WellKnownPrefix.Contains(address.WithZone("")) && (policy.AllowPrivate || publicNetworkAddress(address))
 }
+
+var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 
 func publicNetworkAddress(address netip.Addr) bool {
 	address = address.Unmap()
@@ -319,7 +332,7 @@ var nonPublicNetworkPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("::/96"),
 	netip.MustParsePrefix("::ffff:0:0:0/96"),
-	netip.MustParsePrefix("64:ff9b::/96"),
+	nat64WellKnownPrefix,
 	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001::/23"),

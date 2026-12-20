@@ -165,3 +165,122 @@ func TestPolicyDialerUsesCustomResolverAndEnforcesPolicy(t *testing.T) {
 		t.Fatalf("resolvedHost = %q, err = %v", resolvedHost, err)
 	}
 }
+
+func TestPermittedNetworkAddressesFiltersPublicNAT64InDualStack(t *testing.T) {
+	if publicNetworkAddress(netip.MustParseAddr("64:ff9b::1.1.1.1")) {
+		t.Fatal("64:ff9b::1.1.1.1 must remain non-public in publicNetworkAddress")
+	}
+
+	resolve := func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("64:ff9b::1.1.1.1"),
+		}, nil
+	}
+
+	got, err := permittedNetworkAddressesWithResolver(context.Background(), "whois.dualstack.example", NetworkPolicy{}, "automatic referral", resolve)
+	if err != nil {
+		t.Fatalf("permittedNetworkAddressesWithResolver() error = %v", err)
+	}
+	if len(got) != 1 || got[0] != netip.MustParseAddr("1.1.1.1") {
+		t.Fatalf("permitted addresses = %v, want [1.1.1.1]", got)
+	}
+
+	var dialed []string
+	dialer := policyDialer{
+		Policy:      NetworkPolicy{},
+		Timeout:     time.Second,
+		Description: "automatic referral",
+		Resolve:     resolve,
+		DialFunc: func(_ context.Context, _, target string) (net.Conn, error) {
+			dialed = append(dialed, target)
+			client, server := net.Pipe()
+			_ = server.Close()
+			return client, nil
+		},
+	}
+	conn, err := dialer.DialContext(context.Background(), "tcp", "whois.dualstack.example:43")
+	if err != nil {
+		t.Fatalf("DialContext() error = %v", err)
+	}
+	_ = conn.Close()
+	if len(dialed) != 1 || dialed[0] != "1.1.1.1:43" {
+		t.Fatalf("dialed targets = %v, want [1.1.1.1:43]", dialed)
+	}
+}
+
+func TestAllowPrivateStillExcludesNAT64(t *testing.T) {
+	policy := NetworkPolicy{AllowPrivate: true}
+	for _, address := range []string{"64:ff9b::1.1.1.1", "64:ff9b::127.0.0.1", "64:ff9b::1.1.1.1%eth0"} {
+		if policy.permitsNameserver(address) {
+			t.Errorf("permitted NAT64 nameserver %s", address)
+		}
+		if _, err := permittedAutomaticAddresses(context.Background(), address, policy); !errors.Is(err, errPrivateNetworkDestination) {
+			t.Errorf("permittedAutomaticAddresses(%s) error = %v, want errPrivateNetworkDestination", address, err)
+		}
+	}
+}
+
+func TestPermittedNetworkAddressesStillBlocksPrivateAndNAT64Only(t *testing.T) {
+	cases := []struct {
+		name      string
+		addresses []netip.Addr
+	}{
+		{
+			name: "dual-stack with loopback NAT64",
+			addresses: []netip.Addr{
+				netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddr("64:ff9b::127.0.0.1"),
+			},
+		},
+		{
+			name: "dual-stack with RFC1918 NAT64",
+			addresses: []netip.Addr{
+				netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddr("64:ff9b::10.0.0.1"),
+			},
+		},
+		{
+			name: "dual-stack with local-use NAT64 prefix",
+			addresses: []netip.Addr{
+				netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddr("64:ff9b:1::1"),
+			},
+		},
+		{
+			name: "dual-stack with zoned NAT64",
+			addresses: []netip.Addr{
+				netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddr("64:ff9b::1.1.1.1%eth0"),
+			},
+		},
+		{
+			name: "NAT64-only host",
+			addresses: []netip.Addr{
+				netip.MustParseAddr("64:ff9b::1.1.1.1"),
+			},
+		},
+		{
+			name: "dual-stack with private IPv4 and public NAT64",
+			addresses: []netip.Addr{
+				netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddr("64:ff9b::1.1.1.1"),
+				netip.MustParseAddr("127.0.0.1"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addrs, err := permittedNetworkAddressesWithResolver(
+				context.Background(),
+				"blocked.example",
+				NetworkPolicy{},
+				"automatic referral",
+				func(context.Context, string) ([]netip.Addr, error) { return tc.addresses, nil },
+			)
+			if addrs != nil || !errors.Is(err, errPrivateNetworkDestination) {
+				t.Fatalf("got (%v, %v), want errPrivateNetworkDestination", addrs, err)
+			}
+		})
+	}
+}
