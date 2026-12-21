@@ -56,7 +56,7 @@ update_information="gh-releases-zsync|masterhej|whodis|$channel|whodis-gui-*-${r
 NO_STRIP=1 LDAI_VERSION="$version" LDAI_OUTPUT="$output" LDAI_UPDATE_INFORMATION="$update_information" "$linuxdeploy" \
     --appdir "$app_dir" \
     --desktop-file "$desktop" \
-    --icon-file "$app_dir/usr/share/pixmaps/net.cyberbrand.whodis.png" \
+    --icon-file "$app_dir/usr/share/icons/hicolor/512x512/apps/net.cyberbrand.whodis.png" \
     --output appimage
 # linuxdeploy's bundled zsyncmake writes the sidecar into the working directory.
 zsync="$(basename "$output").zsync"

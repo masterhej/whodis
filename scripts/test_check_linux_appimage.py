@@ -1,13 +1,66 @@
-"""Offline regression tests for the packaged ELF compatibility audit."""
+"""Offline regression tests for the packaged ELF and X11 startup checks."""
 import importlib.util
 from pathlib import Path
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('linux_appimage', Path(__file__).with_name('check-linux-appimage.py'))
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
+
+
+class VisibleWindowTest(unittest.TestCase):
+    def setUp(self):
+        self.process = SimpleNamespace(pid=40)
+        group = patch.object(checker.os, 'getpgid', return_value=self.process.pid, create=True)
+        self.getpgid = group.start()
+        self.addCleanup(group.stop)
+
+    def find_window(self, *, pid='42\n', status=0, width=900, height=640):
+        search = subprocess.CompletedProcess(['xdotool', 'search'], 0, stdout='123\n')
+        owner = subprocess.CompletedProcess(['xdotool', 'getwindowpid', '123'], status, stdout=pid)
+        geometry = f'WIDTH={width}\nHEIGHT={height}\n'
+        with patch.object(checker.subprocess, 'run', side_effect=[search, owner]) as run, \
+                patch.object(checker, 'output', return_value=geometry):
+            window = checker.visible_window(self.process, {'DISPLAY': ':99'})
+        self.assertEqual(run.call_args.args[0], owner.args)
+        return window
+
+    def test_window_in_appimage_process_group(self):
+        window = self.find_window()
+        self.getpgid.assert_called_once_with(42)
+        self.assertEqual(window['pid'], 42)
+
+    def test_window_in_other_process_group_rejected(self):
+        self.getpgid.return_value = 99
+        self.assertIsNone(self.find_window())
+
+    def test_missing_pid_on_isolated_display(self):
+        window = self.find_window(pid='', status=1, width=100, height=100)
+        self.getpgid.assert_not_called()
+        self.assertEqual(window['window_id'], '123')
+        self.assertIsNone(window['pid'])
+
+    def test_small_window_rejected_with_or_without_pid(self):
+        for pid, status in [('42', 0), ('', 1)]:
+            for width, height in [(99, 100), (100, 99)]:
+                with self.subTest(pid=pid, width=width, height=height):
+                    self.assertIsNone(self.find_window(pid=pid, status=status, width=width, height=height))
+
+    def test_invalid_advertised_pid_rejected(self):
+        for pid in ('', 'invalid', '0', '-1'):
+            with self.subTest(pid=pid):
+                self.assertIsNone(self.find_window(pid=pid))
+        self.getpgid.assert_not_called()
+
+    def test_unresolvable_pid_rejected(self):
+        for error in (ProcessLookupError, OverflowError):
+            with self.subTest(error=error):
+                self.getpgid.side_effect = error
+                self.assertIsNone(self.find_window())
 
 
 class ElfAuditTest(unittest.TestCase):

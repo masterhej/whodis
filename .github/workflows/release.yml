@@ -200,7 +200,7 @@ jobs:
   gui-macos:
     name: Build universal macOS GUI
     needs: validate-release-ref
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
@@ -252,8 +252,13 @@ jobs:
           lipo -create "$RUNNER_TEMP/whodis-engine-amd64" "$RUNNER_TEMP/whodis-engine-arm64" \
             -output "$app/Contents/Helpers/whodis-gui-engine"
           executable=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
-          lipo "$app/Contents/MacOS/$executable" -verify_arch x86_64 arm64
-          lipo "$app/Contents/Helpers/whodis-gui-engine" -verify_arch x86_64 arm64
+          for binary in "$app/Contents/MacOS/$executable" "$app/Contents/Helpers/whodis-gui-engine"; do
+            archs=$(lipo -archs "$binary")
+            if [[ " $archs " != *" arm64 "* || " $archs " != *" x86_64 "* ]]; then
+              echo "Expected arm64 and x86_64 in $binary, found: $archs" >&2
+              exit 1
+            fi
+          done
           resources="$app/Contents/Resources"
           cp LICENSE README.md desktop/packaging/THIRD_PARTY_NOTICES.md desktop/packaging/Unicode-3.0.txt "$resources/"
           scripts/collect-go-licenses.sh "$resources/Go-Licenses"

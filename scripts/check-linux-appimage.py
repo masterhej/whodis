@@ -101,14 +101,20 @@ def visible_window(process, environment):
         return None
     for window in found.stdout.split():
         try:
-            pid = int(output('xdotool', 'getwindowpid', window, env=environment).strip())
-            if os.getpgid(pid) != process.pid:
-                continue
+            # Nuski can omit _NET_WM_PID. On the isolated Xvfb display we
+            # can then rely on the visible window's exact title and size.
+            pid = None
+            owner = subprocess.run(['xdotool', 'getwindowpid', window], text=True,
+                                   capture_output=True, env=environment, timeout=5)
+            if owner.returncode == 0:
+                pid = int(owner.stdout)
+                if pid <= 0 or os.getpgid(pid) != process.pid:
+                    continue
             geometry = output('xdotool', 'getwindowgeometry', '--shell', window, env=environment)
             fields = dict(line.split('=', 1) for line in geometry.splitlines() if '=' in line)
             if int(fields.get('WIDTH', '0')) >= 100 and int(fields.get('HEIGHT', '0')) >= 100:
                 return {'window_id': window, 'pid': pid, 'geometry': fields}
-        except (ValueError, ProcessLookupError, subprocess.CalledProcessError):
+        except (ValueError, OverflowError, ProcessLookupError, subprocess.CalledProcessError):
             continue
     return None
 
