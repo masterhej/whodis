@@ -10,7 +10,7 @@ set(WHODIS_BUNDLE_VERSION "${WHODIS_VERSION}" CACHE STRING "Numeric macOS bundle
 option(WHODIS_BUILD_ENGINE "Build the Go whodis-gui-engine helper binary" ON)
 option(WHODIS_REQUIRE_PINNED_NUSKI "Skip sibling Nuski checkout and resolve installed or pinned Nuski" OFF)
 set(NUSKI_SOURCE_DIR "" CACHE PATH "Optional explicit path to a Nuski source tree")
-set(NUSKI_GIT_TAG "14f6238c14a1d5ab24425b3115070999cc04b4ca" CACHE STRING "Pinned Nuski git commit for FetchContent fallback")
+set(NUSKI_GIT_TAG "391a6d49eaa8bed0929b8810aaac1b88be621d87" CACHE STRING "Pinned Nuski git commit for FetchContent fallback")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

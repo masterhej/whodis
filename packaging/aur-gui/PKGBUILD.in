@@ -12,7 +12,7 @@ makedepends=('cmake' 'git' 'go' 'ninja')
 checkdepends=('ttf-dejavu')
 options=('!lto')
 source=("whodis_${pkgver}_source.tar.gz::${url}/releases/download/v${pkgver}/whodis_${pkgver}_source.tar.gz"
-        'git+https://github.com/cyberfracture/nuski.git#commit=14f6238c14a1d5ab24425b3115070999cc04b4ca')
+        'git+https://github.com/cyberfracture/nuski.git#commit=391a6d49eaa8bed0929b8810aaac1b88be621d87')
 sha256sums=('@SHA256@' 'SKIP')
 
 prepare() {

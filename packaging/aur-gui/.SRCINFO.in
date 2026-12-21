@@ -15,7 +15,7 @@ pkgbase = whodis-gui
 	depends = glibc
 	options = !lto
 	source = whodis_@PKGVER@_source.tar.gz::https://github.com/Alex9001/whodis/releases/download/v@PKGVER@/whodis_@PKGVER@_source.tar.gz
-	source = git+https://github.com/cyberfracture/nuski.git#commit=14f6238c14a1d5ab24425b3115070999cc04b4ca
+	source = git+https://github.com/cyberfracture/nuski.git#commit=391a6d49eaa8bed0929b8810aaac1b88be621d87
 	sha256sums = @SHA256@
 	sha256sums = SKIP
 
