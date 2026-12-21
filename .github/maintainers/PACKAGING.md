@@ -41,9 +41,23 @@ software fallback. Packages need no GUI framework DLLs or plugins. Check
 that each bundle includes the private engine, `THIRD_PARTY_NOTICES.md`,
 `Unicode-3.0.txt`, and `Go-Licenses/MODULES.txt`.
 
+The Linux release jobs also publish prebuilt Arch and Artix Linux packages
+without a systemd dependency. Each job runs `scripts/package-gui-arch.sh`
+with `--from-build` to stage a fresh install from the AppImage build. The
+package places the engine in `/usr/lib/whodis`. For a standalone build, run
+`scripts/package-gui-arch.sh "$version" build-gui release-assets` with
+`bsdtar`, `gzip`, and `zstd` installed alongside the desktop build tools.
+
+Check `checksums.txt` for `whodis-gui-<pkgver>-1-<arch>.pkg.tar.zst` on both
+`x86_64` and `aarch64`. The package version drops the leading `v` and replaces
+hyphens with dots, so `v2.7.0-rc1` becomes `2.7.0.rc1-1` including the package
+release. The Arch Linux container runs `namcap` and `pacman -U` on the exact
+x86_64 asset, checks installed files and dependencies, and tests the engine
+handshake and headless GUI startup before publication.
+
 ## AppImage catalog and external updates
 
-Linux packages are built on Ubuntu 22.04 and named
+AppImages are built on Ubuntu 22.04 and named
 `whodis-gui-<version>-x86_64.AppImage` / `whodis-gui-<version>-aarch64.AppImage`.
 Each has a checksummed `.AppImage.zsync` sidecar and embedded
 `gh-releases-zsync|masterhej|whodis|latest|whodis-gui-*-<architecture>.AppImage.zsync`

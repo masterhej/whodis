@@ -282,6 +282,11 @@ Download `whodis-gui` from the
   published beside each release asset for external AppImageUpdate-compatible
   tools, which fetch it automatically. Stable packages track the latest stable
   release.
+- **Arch and Artix Linux** users can download a prebuilt
+  `whodis-gui-<pkgver>-1-<arch>.pkg.tar.zst` for `x86_64` or `aarch64`.
+  The package has no systemd dependency. From the download directory, run
+  `sudo pacman -U ./whodis-gui-2.7.0-1-x86_64.pkg.tar.zst` with the filename
+  you downloaded.
 - **Windows:** use the per-user NSIS setup executable or portable ZIP (`amd64` / `arm64`).
 - **macOS:** open the universal DMG (`x86_64` + Apple Silicon `arm64`) and drag
   Whodis into Applications.

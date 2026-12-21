@@ -68,6 +68,7 @@ jobs:
           sh -n scripts/render-aur-gui.sh
           sh -n scripts/publish-aur-gui.sh
           sh -n scripts/package-gui-linux.sh
+          sh -n scripts/package-gui-arch.sh
           sh -n scripts/render-community-packages.sh
           sh -n scripts/check-complexity.sh
           sh -n scripts/collect-go-licenses.sh
@@ -75,7 +76,7 @@ jobs:
       - name: Test packaging validators
         run: |
           sudo apt-get update
-          sudo apt-get install -y zsync
+          sudo apt-get install -y zsync libarchive-tools zstd
           python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Validate AUR template rendering
         run: |
@@ -242,11 +243,12 @@ jobs:
       - name: Install desktop build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y appstream clang clang-tidy cmake desktop-file-utils ninja-build fonts-dejavu-core
+          sudo apt-get install -y appstream clang clang-tidy cmake desktop-file-utils ninja-build fonts-dejavu-core libarchive-tools zstd
       - name: Configure and build
         run: |
           cmake -S desktop -B build-gui -G Ninja \
-            -DWHODIS_VERSION=ci -DWHODIS_REQUIRE_PINNED_NUSKI=ON -DBUILD_TESTING=ON
+            -DCMAKE_INSTALL_PREFIX=/usr -DWHODIS_VERSION=0.0.0-ci \
+            -DWHODIS_REQUIRE_PINNED_NUSKI=ON -DBUILD_TESTING=ON
       - run: cmake --build build-gui --parallel
       - name: Enforce C++ complexity guardrails
         run: scripts/check-complexity.sh cpp
@@ -283,6 +285,12 @@ jobs:
           test -s "$RUNNER_TEMP/whodis-gui-install/share/licenses/whodis-gui/Go-Licenses/MODULES.txt"
           desktop-file-validate "$RUNNER_TEMP/whodis-gui-install/share/applications/net.cyberbrand.whodis.desktop"
           appstreamcli validate --no-net "$RUNNER_TEMP/whodis-gui-install/share/metainfo/net.cyberbrand.whodis.appdata.xml"
+      - name: Package and verify the Arch and Artix desktop application
+        run: |
+          scripts/package-gui-arch.sh --from-build 0.0.0-ci build-gui "$RUNNER_TEMP/whodis-arch-pkg"
+          package="$RUNNER_TEMP/whodis-arch-pkg/whodis-gui-0.0.0.ci-1-x86_64.pkg.tar.zst"
+          zstd -t "$package"
+          bsdtar -tf "$package"
 
   release-snapshot:
     needs:

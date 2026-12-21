@@ -122,6 +122,11 @@ One stable tag builds both applications:
   each with embedded external-update information and a matching `.zsync` file.
   See [packaging guidance](../.github/maintainers/PACKAGING.md) for catalog and
   release validation.
+- Arch and Artix Linux packages are prebuilt for `x86_64` and `aarch64` and
+  require no systemd. Verify the downloaded `.pkg.tar.zst` against the release
+  `checksums.txt`, then install it with `sudo pacman -U` followed by the file
+  path. The GUI runs from `/usr/bin/whodis-gui` and finds its private engine
+  in `/usr/lib/whodis`.
 - Windows jobs publish amd64 and arm64 per-user NSIS installers and portable ZIPs.
 - macOS publishes one universal DMG for Intel and Apple silicon.
 
