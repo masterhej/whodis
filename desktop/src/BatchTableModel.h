@@ -1,14 +1,10 @@
 #pragma once
 
-#include <QAbstractTableModel>
-#include <QJsonObject>
-#include <QSortFilterProxyModel>
-#include <QVector>
+#include "JsonUtil.h"
 
-class BatchTableModel final : public QAbstractTableModel
-{
-    Q_OBJECT
+#include <array>
 
+class BatchTableModel final {
 public:
     enum Column {
         TargetColumn = 0,
@@ -22,11 +18,6 @@ public:
         ColumnCount
     };
 
-    enum DataRole {
-        ItemIndexRole = Qt::UserRole + 1,
-        StatusCategoryRole
-    };
-
     enum StatusCategory {
         PendingStatus = 0,
         OkStatus,
@@ -34,62 +25,53 @@ public:
         ErrorStatus
     };
 
-    explicit BatchTableModel(QObject *parent = nullptr);
+    void setTargets(const std::vector<std::string>& targets);
+    void setItems(std::vector<JsonUtil::Object> items);
+    void setItem(int index, JsonUtil::Object item);
+    void markPending(int index, std::string_view state = "Queued for retry");
+    void settlePending(bool canceled, std::string_view error);
+    static bool hasPopulatedResults(const JsonUtil::Object& report);
+    static bool needsRawFetch(const JsonUtil::Object& item);
+    bool needsRawFetch(int index) const;
+    void setRawSources(int index, JsonUtil::Array sources);
 
-    int rowCount(const QModelIndex &parent = {}) const override;
-    int columnCount(const QModelIndex &parent = {}) const override;
-    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
-    QVariant headerData(int section, Qt::Orientation orientation, int role = Qt::DisplayRole) const override;
-    Qt::ItemFlags flags(const QModelIndex &index) const override;
+    void setStatusFilter(int category);
+    void setSearchText(std::string_view text);
+    void setSort(int column, bool ascending = true);
 
-    void setTargets(const QStringList &targets);
-    void setItems(const QVector<QJsonObject> &items);
-    void setItem(int index, const QJsonObject &item);
-    QJsonObject item(int index) const;
-    QVector<QJsonObject> items() const;
-    void markPending(int index, const QString &state);
-    void settlePending(bool canceled, const QString &error);
-
-    static bool hasPopulatedResults(const QJsonObject &report);
-    static bool needsRawFetch(const QJsonObject &item);
+    int sourceRowCount() const;
+    int visibleRowCount() const;
+    // Both mappings return -1 for missing or filtered rows.
+    int sourceIndexForVisibleRow(int row) const;
+    int visibleRowForSourceIndex(int index) const;
+    static std::string_view headerText(int column);
+    std::string_view cellText(int visibleRow, int column) const;
+    std::string_view cellTooltip(int visibleRow, int column) const;
+    const JsonUtil::Object& itemAtSource(int index) const;
+    int errorCount() const;
+    int partialCount() const;
+    int pendingCount() const;
 
 private:
     struct Row {
-        QJsonObject item;
-        QString target;
-        QString state;
-        QString expiration;
-        QString registrar;
-        QVariant dnsRecordCount;
-        QString dnsRecordTypes;
-        QString summary;
-        QString protocol;
-        QString error;
-        QString stateOverride;
-        QString terminalError;
-        StatusCategory statusCategory = PendingStatus;
-        bool pending = false;
+        JsonUtil::Object item;
+        std::array<std::string, ColumnCount> cells;
+        std::string tooltip;
+        int dnsCount = -1;
+        StatusCategory status = PendingStatus;
     };
 
-    void recompute(Row &row) const;
-    QVector<Row> m_rows;
-};
+    static Row makeRow(JsonUtil::Object item);
+    bool matches(const Row& row) const;
+    void updateView() const;
+    int count(StatusCategory status) const;
 
-class BatchFilterProxyModel final : public QSortFilterProxyModel
-{
-    Q_OBJECT
-
-public:
-    explicit BatchFilterProxyModel(QObject *parent = nullptr);
-
-    void setSearchText(const QString &text);
-    void setStatusFilter(int category);
-
-protected:
-    bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
-    bool lessThan(const QModelIndex &left, const QModelIndex &right) const override;
-
-private:
-    QString m_searchText;
-    int m_statusFilter = -1;
+    std::vector<Row> rows_;
+    std::string search_;
+    int statusFilter_ = -1;
+    int sortColumn_ = -1;
+    bool ascending_ = true;
+    mutable bool dirty_ = true;
+    mutable std::vector<int> visible_;
+    mutable std::vector<int> reverse_;
 };

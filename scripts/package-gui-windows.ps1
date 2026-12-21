@@ -56,23 +56,25 @@ $basename = "whodis-gui_windows_$Arch"
 $sbom = Join-Path $work "$basename.sbom.json"
 $setup = Join-Path $work "$($basename)_setup.exe"
 $portable = Join-Path $work "$($basename)_portable.zip"
-$originalPlatform = $env:QT_QPA_PLATFORM
 $originalGoArch = $env:GOARCH
 try {
     $env:GOARCH = $Arch
-    Invoke-Checked cmake @('-S', "$root/desktop", '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-        "-DCMAKE_INSTALL_PREFIX=$stage", "-DWHODIS_VERSION=$Version", '-DBUILD_TESTING=ON')
+    $configure = @('-S', "$root/desktop", '-B', $build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+        "-DCMAKE_INSTALL_PREFIX=$stage", "-DWHODIS_VERSION=$Version", '-DWHODIS_REQUIRE_PINNED_NUSKI=ON',
+        '-DBUILD_TESTING=ON')
+    if ($env:NUSKI_SOURCE_DIR) { $configure += "-DNUSKI_SOURCE_DIR=$env:NUSKI_SOURCE_DIR" }
+    Invoke-Checked cmake $configure
     Invoke-Checked cmake @('--build', $build, '--parallel')
-    $env:QT_QPA_PLATFORM = 'offscreen'
     Invoke-Checked ctest @('--test-dir', $build, '--output-on-failure')
     Invoke-Checked cmake @('--install', $build)
-    Invoke-Checked windeployqt @('--release', '--no-translations', "$payload/whodis-gui.exe")
-    Copy-Item "$root/README.md", "$root/LICENSE", "$root/desktop/packaging/THIRD_PARTY_NOTICES.md" -Destination $payload
-    Copy-Item "$root/desktop/packaging/qt-licenses" -Destination "$payload/Qt-Licenses" -Recurse
+    Copy-Item "$root/README.md", "$root/LICENSE", "$root/desktop/packaging/THIRD_PARTY_NOTICES.md",
+        "$root/desktop/packaging/Unicode-3.0.txt" -Destination $payload
     Invoke-Checked $gitBash @(("$PSScriptRoot/collect-go-licenses.sh" -replace '\\','/'), ("$payload/Go-Licenses" -replace '\\','/'))
-    foreach ($required in 'whodis-gui.exe', 'whodis-gui-engine.exe', 'Qt6Core.dll', 'platforms/qwindows.dll',
-        'Qt-Licenses/LGPL-3.0-only.txt', 'Qt-Licenses/GPL-3.0-only.txt') {
-        if (!(Test-Path -LiteralPath "$payload/$required" -PathType Leaf)) { throw "Missing staged file $required" }
+    $requiredFiles = @('whodis-gui.exe', 'whodis-gui-engine.exe', 'README.md', 'LICENSE',
+        'THIRD_PARTY_NOTICES.md', 'Unicode-3.0.txt', 'Go-Licenses/MODULES.txt')
+    foreach ($required in $requiredFiles) {
+        if (!(Test-Path -LiteralPath "$payload/$required" -PathType Leaf) -or
+            (Get-Item -LiteralPath "$payload/$required").Length -eq 0) { throw "Missing or empty staged file $required" }
     }
     Invoke-Checked syft @("dir:$payload", '--output', "spdx-json=$sbom")
     $inventory = Get-Content -Raw -LiteralPath $sbom | ConvertFrom-Json
@@ -86,13 +88,19 @@ try {
         "$root/desktop/packaging/windows/installer.nsi")
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($payload, $portable)
+    $archive = [IO.Compression.ZipFile]::OpenRead($portable)
+    try {
+        $entries = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+        foreach ($required in $requiredFiles) {
+            if ($entries -notcontains $required) { throw "Missing portable ZIP entry $required" }
+        }
+    } finally { $archive.Dispose() }
     if ($TestInstaller -or $LegacySetupExe) {
         & "$PSScriptRoot/test-windows-installer.ps1" -SetupExe $setup -StageDir $payload -Makensis $Makensis -LegacySetupExe $LegacySetupExe
     }
     [IO.Directory]::CreateDirectory($OutputDir) | Out-Null
     Move-Item -LiteralPath $setup, $portable, $sbom -Destination $OutputDir -Force
 } finally {
-    $env:QT_QPA_PLATFORM = $originalPlatform
     $env:GOARCH = $originalGoArch
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 }

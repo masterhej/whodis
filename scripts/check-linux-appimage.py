@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Audit packaged ELF compatibility and capture Whodis's visible X11 startup.
 
-Run under an isolated xvfb-run display, without a Qt SDK installed:
+Run under an isolated xvfb-run display:
   xvfb-run -a python3 scripts/check-linux-appimage.py IMAGE --evidence DIRECTORY
 Needs binutils, libc-bin, xdotool, ImageMagick, Xvfb, and the runtime libraries.
 No domain lookup is requested. Visibility is evidence of startup, not a complete
@@ -86,7 +86,10 @@ def inspect_elf(root, report):
         inspected.append(record)
         # Retain partial evidence even if a later ELF fails.
         report.write_text(json.dumps(inspected, indent=2) + '\n')
-    require(len(inspected) > 10, f'Unexpectedly few packaged ELF files: {len(inspected)}')
+    require(len(inspected) >= 2, f'Unexpectedly few packaged ELF files: {len(inspected)}')
+    audited = {record['path'] for record in inspected}
+    for required in ('usr/bin/whodis-gui', 'usr/libexec/whodis/whodis-gui-engine'):
+        require(required in audited, f'Missing or unaudited ELF: {required}')
     return len(inspected)
 
 
@@ -112,10 +115,10 @@ def visible_window(process, environment):
 
 def launch(appimage, state, evidence):
     require(bool(os.environ.get('DISPLAY')), 'DISPLAY is required; run with xvfb-run -a')
-    environment = {**os.environ, 'QT_QPA_PLATFORM': 'xcb', 'APPIMAGE_EXTRACT_AND_RUN': '1',
+    environment = {**os.environ, 'APPIMAGE_EXTRACT_AND_RUN': '1',
                    'HOME': str(state), 'XDG_CONFIG_HOME': str(state / 'config'),
                    'XDG_DATA_HOME': str(state / 'data'), 'XDG_CACHE_HOME': str(state / 'cache')}
-    for key in ('QT_PLUGIN_PATH', 'QT_QPA_PLATFORM_PLUGIN_PATH', 'LD_LIBRARY_PATH', 'LD_PRELOAD'):
+    for key in ('WAYLAND_DISPLAY', 'LD_LIBRARY_PATH', 'LD_PRELOAD'):
         environment.pop(key, None)
     with (evidence / 'startup.log').open('w') as log:
         process = subprocess.Popen([str(appimage)], env=environment, stdout=log, stderr=log,

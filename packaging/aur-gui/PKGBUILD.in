@@ -7,11 +7,13 @@ pkgdesc='Native interface for evidence-backed domain investigation with Whodis'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Alex9001/whodis'
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'qt6-base')
+depends=('gcc-libs' 'glibc')
 makedepends=('cmake' 'git' 'go' 'ninja')
+checkdepends=('ttf-dejavu')
 options=('!lto')
-source=("whodis_${pkgver}_source.tar.gz::${url}/releases/download/v${pkgver}/whodis_${pkgver}_source.tar.gz")
-sha256sums=('@SHA256@')
+source=("whodis_${pkgver}_source.tar.gz::${url}/releases/download/v${pkgver}/whodis_${pkgver}_source.tar.gz"
+        'git+https://github.com/cyberfracture/nuski.git#commit=14f6238c14a1d5ab24425b3115070999cc04b4ca')
+sha256sums=('@SHA256@' 'SKIP')
 
 prepare() {
   cd "whodis_${pkgver}"
@@ -24,6 +26,8 @@ build() {
     -DCMAKE_BUILD_TYPE=None \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DWHODIS_VERSION="${pkgver}" \
+    -DWHODIS_REQUIRE_PINNED_NUSKI=ON \
+    -DNUSKI_SOURCE_DIR="${srcdir}/nuski" \
     -DBUILD_TESTING=ON
   cmake --build build-gui
 }
@@ -31,7 +35,7 @@ build() {
 check() {
   cd "whodis_${pkgver}"
   go -C v2 test ./...
-  QT_QPA_PLATFORM=offscreen ctest --test-dir build-gui --output-on-failure
+  ctest --test-dir build-gui --output-on-failure
 }
 
 package() {

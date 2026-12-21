@@ -1,108 +1,92 @@
 #pragma once
 
-#include <QHash>
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QWidget>
+#include "DataGridView.h"
+#include "ReportFormat.h"
+#include "WorkbenchControls.h"
 
-class QComboBox;
-class QAbstractItemView;
-class QHBoxLayout;
-class QLabel;
-class QPoint;
-class QPlainTextEdit;
-class QPushButton;
-class QSplitter;
-class QTableWidget;
-class QTabWidget;
-class QTreeWidget;
-class QTreeWidgetItem;
+#include <array>
+#include <functional>
+#include <map>
 
-namespace ReportView {
-QString details(const QJsonValue &value);
-QJsonObject reportDNS(const QJsonObject &report);
-QJsonArray operationRecords(const QJsonObject &dns);
-QJsonArray findings(const QJsonObject &report);
-}
-
-class ResultWidget final : public QWidget
-{
-    Q_OBJECT
-
+class ResultWidget final : public nuski::ui::Widget {
 public:
-    explicit ResultWidget(QWidget *parent = nullptr);
+    ResultWidget();
 
     void clearResult();
-    void setItem(const QJsonObject &item);
-    void setReportItem(const QJsonObject &item);
-    void setInvestigationLinkProviders(const QJsonArray &providers);
+    void setItem(const JsonUtil::Object& item);
+    void setReportItem(const JsonUtil::Object& item);
+    void setInvestigationLinkProviders(const JsonUtil::Array& providers);
     void showDNSTab();
-    void setRawSources(const QJsonArray &sources);
-    QString fullResultText() const;
-    QString selectionText() const;
+    void setRawSources(const JsonUtil::Array& sources);
+    std::string fullResultText() const;
+    std::string selectionText() const;
     bool hasSelection() const;
-    QString currentTarget() const;
-    QString currentRawSource() const;
+    std::string currentTarget() const;
+    std::string currentRawSource() const;
     bool hasRawSource() const;
     int dnsRowCount() const;
     int relatedRowCount() const;
+    std::string activeTabName() const;
+    std::vector<std::string> visibleTabNames() const;
 
-signals:
-    void pivotRequested(const QString &target, const QString &operation);
-    void investigateRequested(const QString &target);
-    void selectionAvailabilityChanged();
+    nuski::Signal<const std::string&, const std::string&> pivotRequested;
+    nuski::Signal<const std::string&> investigateRequested;
+    nuski::Signal<> selectionAvailabilityChanged;
+
+    struct MenuItem {
+        std::string label; // Empty for separators.
+        std::function<void()> trigger{};
+        std::vector<MenuItem> children{};
+    };
+    std::vector<MenuItem> contextMenuItems(DataGridView&, std::size_t row, std::size_t column);
+
+    nuski::gfx::SizeF measure(float, float) override;
+    void arrange(nuski::gfx::RectF) override;
+    bool onPointer(const nuski::window::PointerButtonEvent&, nuski::ui::UiContext&) override;
 
 private:
-    void populateOverview(const QJsonObject &result);
-    void populateInvestigationOverview(const QJsonObject &investigation);
-    void populateDNS(const QJsonObject &result);
-    void populateReportDNS(const QJsonObject &report);
-    void populateCompare(const QJsonObject &report);
-    void populateDelegation(const QJsonObject &report);
-    void populateServices(const QJsonObject &report);
-    void activateFinding(int row);
-    void populateFindings(const QJsonObject &report);
-    void populateInvestigation(const QJsonObject &report);
-    void populateResearch(const QJsonObject &report);
-    void populateErrors(const QJsonObject &report);
-    void populateContacts(const QJsonObject &result);
-    void populateRaw(const QJsonArray &sources);
-    void clearStackDetails();
-    void showStackDetails(QTreeWidgetItem *item);
-    QAbstractItemView *currentSelectionView() const;
-    void showItemContextMenu(QAbstractItemView *view, const QPoint &position);
-    void showLabelContextMenu(QLabel *label, const QPoint &position);
-    void updateResearchActions();
-    void openSelectedResearchLink();
-    void refreshViews();
+    enum Tab : std::size_t {
+        Overview, Stack, Research, Related, DNS, Compare, Delegation, Services,
+        Findings, Errors, Contacts, Raw, TabCount
+    };
+    using Menu = std::vector<MenuItem>;
 
-    QWidget *m_reportPage;
-    QPlainTextEdit *m_findingEvidence;
-    QTabWidget *m_tabs;
-    QTreeWidget *m_overview;
-    QTableWidget *m_dns;
-    QTableWidget *m_compare;
-    QTableWidget *m_delegation;
-    QTableWidget *m_services;
-    QTableWidget *m_findings;
-    QTreeWidget *m_stack;
-    QWidget *m_stackPage;
-    QSplitter *m_stackSplitter;
-    QLabel *m_stackDetailTitle;
-    QLabel *m_stackDetailSummary;
-    QTableWidget *m_evidence;
-    QTreeWidget *m_research;
-    QWidget *m_researchPage;
-    QPushButton *m_openResearch;
-    QPushButton *m_copyResearch;
-    QTableWidget *m_related;
-    QTableWidget *m_errors;
-    QTableWidget *m_contacts;
-    QComboBox *m_rawSource;
-    QPlainTextEdit *m_rawText;
-    QWidget *m_rawPage;
-    QLabel *m_emptyLabel;
-    QJsonObject m_item;
-    QHash<QString, QString> m_researchPurposes;
-    QAbstractItemView *m_lastSelectionView;
+    DataGridView& makeGrid(Widget&, std::string id, std::string key,
+                           std::vector<DataGridView::ColumnConfig> columns);
+    void buildPages();
+    void buildStack();
+    void buildResearch();
+    void buildRaw();
+    void showReport(Tab initial);
+    bool selectTab(Tab);
+    void populateStack(const JsonUtil::Object&);
+    void updateStackDetails();
+    void populateResearch(const JsonUtil::Object&);
+    std::string researchUrl() const;
+    void openLink(const std::string&);
+    void activateFinding(std::size_t row);
+    void populateRaw(const JsonUtil::Array&);
+    DataGridView* selectionGrid() const;
+    WrappedTextView* focusedText() const;
+    Menu pivotActions(const std::string& target);
+    MenuItem copyAction(std::string label, std::string text);
+    void showMenu(Menu, nuski::gfx::RectF anchor);
+
+    nuski::ui::StackBox& pages_;
+    nuski::ui::FlexBox& reportPage_;
+    ClosableTabBar& tabs_;
+    nuski::ui::StackBox& views_;
+    WrappedTextView& findingEvidence_;
+    std::array<DataGridView*, Raw> grids_{};
+    std::vector<Tab> visibleTabs_;
+    DataGridView* lastSelection_ = nullptr;
+    WrappedTextView* detailTitle_ = nullptr;
+    WrappedTextView* detailSummary_ = nullptr;
+    DataGridView* evidence_ = nullptr;
+    nuski::ui::Button* openResearch_ = nullptr;
+    nuski::ui::Button* copyResearch_ = nullptr;
+    DynamicComboBox* rawSource_ = nullptr;
+    WrappedTextView* rawText_ = nullptr;
+    JsonUtil::Object item_;
+    std::map<std::string, std::string> purposes_;
 };

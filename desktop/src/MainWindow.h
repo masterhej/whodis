@@ -1,117 +1,111 @@
 #pragma once
 
-#include <QHash>
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QMainWindow>
+#include "AdvancedDialog.h"
+#include "BatchWindow.h"
+#include "EngineClient.h"
+#include "HelpDialog.h"
 
-class QAction;
-class AdvancedDialog;
-class EngineClient;
-class HelpDialog;
-class QLineEdit;
-class QTabWidget;
-class QCheckBox;
-class QComboBox;
-class QStringListModel;
-class QProgressBar;
-class QPushButton;
-class QTimer;
-class ResultWidget;
-
-class MainWindow final : public QMainWindow
-{
-    Q_OBJECT
-
+class MainWindow final : public nuski::ui::FlexBox {
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    explicit MainWindow(nuski::EventLoop& loop, bool headlessWindows = false, bool autoStart = true);
     ~MainWindow() override;
 
-protected:
-    void closeEvent(QCloseEvent *event) override;
+    EngineClient& engine() { return engine_; }
+    nuski::ui::ActionRegistry& actions() { return actions_; }
+    AdvancedDialog& advanced() { return advanced_; }
+    HelpWindow& helpWindow() { return help_; }
+    BatchWindowHost* batchWindow() const { return batches_.empty() ? nullptr : batches_.back().get(); }
+    ResultWidget& currentResult() const;
+    std::string currentToken() const;
+    void setSaveFilePicker(BatchWindow::FilePicker picker) { saveFile_ = std::move(picker); }
+    nuski::Signal<> closeRequested;
 
-private slots:
+    void arrange(nuski::gfx::RectF) override;
+
+private:
+    using Object = JsonUtil::Object;
+    using Button = nuski::ui::Button;
+    struct Tab;
+
+    void buildMenus();
+    void buildToolbar();
+    void buildQuery();
+    void buildDNS();
+    void buildWarning();
+    void connectEngine();
+    void paintChildren(nuski::gfx::Painter&, nuski::ui::UiContext&) override;
+    void status(std::string);
+    void updateActions();
+    void updateSelection();
+    void copy(bool full);
+    void newTab();
+    void activateTab(std::size_t);
+    void closeTab(std::size_t);
+    void cancel(Tab&);
+    void navigate(int);
+    void showEntry(Tab&);
+    void pivot(std::string target, std::string operation);
     void scheduleValidation();
     void validateTarget();
-    void runLookup();
-    void runDNSScan();
-    void runDNSQuery();
-    void runDNSCompare();
-    void runDNSTrace();
-    void runDiagnose();
-    void runInvestigate();
-    void runAXFR();
-    void cancelLookup();
+    void parsed(const Object&);
+    void setDNSTypes(bool ip);
+    bool applyDNSOptions(Object&);
+    void startOperation(std::string operation, std::string target = {});
+    void confirmTransfer();
+    void handleResponse(const std::string&, const std::string&, const JsonUtil::Value&);
+    void handleFailure(const std::string&, const std::string&, const std::string&);
+    void finishRun(Tab&, const Object&);
+    void finishRaw(const std::string&, const Object&, const std::string& error = {});
     void openBatch();
-    void openAdvanced();
     void openHelp();
-    void copyFullResult();
-    void copySelection();
-    void saveCurrent();
-    void saveRedacted();
-    void newTab();
-    void closeTab(int index);
     void openPalette();
     void openAudit();
     void compareTabs();
-    void handleResponse(const QString &id, const QString &method, const QJsonValue &result);
-    void handleFailure(const QString &id, const QString &method, const QString &message);
-    void handleProgress(const QJsonObject &progress);
+    void acceptOptions();
+    void saveResult(bool redact);
+    void writeFile(const std::string& path, std::string_view content);
+    void message(std::string title, std::string body);
+    void saveError(const std::string&);
+
+    nuski::EventLoop& loop_;
+    bool headlessWindows_;
+    EngineClient engine_;
+    AdvancedDialog advanced_;
+    HelpWindow help_;
+    std::vector<std::unique_ptr<BatchWindowHost>> batches_;
+    JsonUtil::Array providers_;
+    BatchWindow::FilePicker saveFile_;
+    std::map<std::string, std::string> pendingExports_;
+    nuski::ui::ActionRegistry actions_;
+    std::map<std::string, Button*> toolbar_;
+    nuski::ui::LineEdit *target_, *customTypes_;
+    Button *lookup_, *inspect_, *dns_, *diagnose_, *investigate_, *batch_, *cancel_, *runDNS_;
+    nuski::ui::ProgressBar* progress_;
+    nuski::ui::FlexBox *dnsBar_, *banner_;
+    std::vector<Button*> chips_;
+    EditableComboBox* resolver_;
+    nuski::ui::CheckBox* dnssec_;
+    ClosableTabBar* tabs_;
+    nuski::ui::StackBox* pages_;
+    nuski::ui::StatusBar* status_;
+    std::vector<std::unique_ptr<Tab>> investigations_;
+    Tab* current_ = nullptr;
+    std::vector<std::string> recent_;
+    nuski::EventLoop::TimerId validation_ = 0;
+    std::string parseRequest_, parseInput_, kind_;
+    bool shortcutsBound_ = false, defaultDNSSEC_ = false;
+};
+
+class MainWindowHost final : public nuski::WeakAnchor {
+public:
+    explicit MainWindowHost(nuski::EventLoop& loop, bool headless = false, bool autoStart = true);
+    ~MainWindowHost();
+    MainWindow* view() const { return view_; }
+    WindowSession* session() const { return session_.get(); }
+    void close();
 
 private:
-    struct Tab;
-    Tab *tabAt(int index) const;
-    void activateTab(int index);
-    void navigate(int delta);
-    void pivot(const QString &target, const QString &operation);
-    void finishRun(Tab *tab, const QJsonObject &lookup);
-    void finishRaw(Tab *tab, const QString &id, const QJsonObject &payload);
-    void saveResult(bool redact);
-    QWidget *createDNSBar();
-    QWidget *createWarning();
-    void setDNSTypes(bool ip);
-    bool applyDNSOptions(QJsonObject &dns);
-    void startOperation(const QString &operation, const QString &relatedTarget = {});
-    void setBusy(bool busy);
-    void updateActionState();
-    void showSaveError(const QString &message);
-
-    EngineClient *m_engine;
-    AdvancedDialog *m_advanced;
-    HelpDialog *m_help;
-    QLineEdit *m_target;
-    QPushButton *m_lookup;
-    QPushButton *m_scan;
-    QPushButton *m_dns;
-    QPushButton *m_diagnose;
-    QPushButton *m_investigate;
-    QPushButton *m_batch;
-    QPushButton *m_cancel;
-    QProgressBar *m_progress;
-    Tab *m_current = nullptr;
-    QTabWidget *m_tabs;
-    QStringListModel *m_recent;
-    QJsonArray m_linkProviders;
-    QAction *m_back;
-    QAction *m_forward;
-    QAction *m_redact;
-    QAction *m_audit;
-    QAction *m_sideBySide;
-    QWidget *m_dnsBar;
-    QList<QPushButton *> m_chips;
-    QLineEdit *m_customTypes;
-    QComboBox *m_resolver;
-    QCheckBox *m_dnssec;
-    QPushButton *m_runDNS;
-    QTimer *m_validationTimer;
-    QAction *m_saveAction;
-    QAction *m_copyResultAction;
-    QAction *m_copySelectionAction;
-    QAction *m_axfrAction;
-    QAction *m_compareAction;
-    QAction *m_traceAction;
-    QString m_parseRequest;
-    QString m_parseInput;
-    QHash<QString, QString> m_pendingExports;
-    QString m_validKind;
+    std::unique_ptr<WindowSession> session_;
+    MainWindow* view_ = nullptr;
+    nuski::ScopedConnection exit_;
 };

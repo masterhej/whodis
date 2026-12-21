@@ -1,1885 +1,1289 @@
 #include "ResultWidget.h"
 
-#include "AdaptiveItemView.h"
 #include "ExternalLinks.h"
-
-#include <QAbstractItemView>
-#include <QApplication>
-#include <QComboBox>
-#include <QClipboard>
-#include <QDateTime>
-#include <QGuiApplication>
-#include <QHash>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonValue>
-#include <QHBoxLayout>
-#include <QItemSelectionModel>
-#include <QLabel>
-#include <QMenu>
-#include <QPlainTextEdit>
-#include <QPointer>
-#include <QPushButton>
-#include <QRegularExpression>
-#include <QSet>
-#include <QSettings>
-#include <QSplitter>
-#include <QStackedLayout>
-#include <QTableWidget>
-#include <QTabWidget>
-#include <QTextCursor>
-#include <QTreeWidget>
-#include <QUrl>
-#include <QVBoxLayout>
+#include "SettingsStore.h"
 
 #include <algorithm>
+#include <cmath>
+#include <regex>
+#include <set>
+
+#include <nuski/ui/desktop_controls.h>
+
+using namespace nuski::ui;
+using namespace JsonUtil;
 
 namespace {
-constexpr int StackKindRole = Qt::UserRole;
-constexpr int StackPayloadRole = Qt::UserRole + 1;
+using Row = DataGridView::Row;
+using Rows = std::vector<Row>;
+using Strings = std::vector<std::string>;
+using ReportView::details;
+using ReportView::fieldLabel;
+using ReportView::joined;
+using ReportView::yesNo;
 
-QString joined(const QJsonValue &value)
-{
-    if (value.isString())
-        return value.toString();
-    if (!value.isArray())
-        return {};
-    QStringList values;
-    for (const QJsonValue &entry : value.toArray()) {
-        if (entry.isString() && !entry.toString().isEmpty())
-            values.append(entry.toString());
-    }
-    return values.join(QStringLiteral(", "));
-}
-
-void addValue(QTreeWidgetItem *parent, const QString &label, const QString &value)
-{
-    if (!value.trimmed().isEmpty())
-        new QTreeWidgetItem(parent, {label, value});
-}
-
-QTreeWidgetItem *addGroup(QTreeWidget *tree, const QString &label)
-{
-    auto *group = new QTreeWidgetItem(tree, {label});
-    QFont font = group->font(0);
-    font.setBold(true);
-    group->setFont(0, font);
-    group->setFirstColumnSpanned(false);
-    group->setExpanded(true);
-    return group;
-}
-
-QTreeWidgetItem *addStackGroup(QTreeWidget *tree, const QString &label)
-{
-    QTreeWidgetItem *group = addGroup(tree, label);
-    group->setFlags(group->flags() & ~Qt::ItemIsSelectable);
-    return group;
-}
-
-void setStackPayload(QTreeWidgetItem *item, const QString &kind, const QJsonObject &payload)
-{
-    item->setData(0, StackKindRole, kind);
-    item->setData(0, StackPayloadRole,
-                  QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact)));
-}
-
-QJsonObject stackPayload(const QTreeWidgetItem *item)
-{
-    if (!item)
-        return {};
-    return QJsonDocument::fromJson(item->data(0, StackPayloadRole).toString().toUtf8()).object();
-}
-
-void configureTable(QTableWidget *table, const QStringList &headers)
-{
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setColumnCount(headers.size());
-    table->setHorizontalHeaderLabels(headers);
-    table->setSelectionBehavior(QAbstractItemView::SelectItems);
-    table->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    table->setSortingEnabled(true);
-    table->setAlternatingRowColors(true);
-}
-
-QList<int> modelIndexPath(QModelIndex index)
-{
-    QList<int> path;
-    while (index.isValid()) {
-        path.prepend(index.row());
-        index = index.parent();
-    }
-    return path;
-}
-
-struct SelectedCell {
-    QModelIndex index;
-    QList<int> path;
+constexpr const char* tabNames[] = {
+    "Overview", "Stack", "Research", "Related", "DNS", "Compare",
+    "Delegation", "Services", "Findings", "Errors", "Contacts", "Raw"
 };
+constexpr auto splitterKey = "result/layout-v1/stack-splitter";
 
-QString selectedItemViewText(const QAbstractItemView *view)
+const Value& field(const Object& parent, std::string_view key)
 {
-    if (!view || !view->selectionModel())
-        return {};
-    QList<SelectedCell> cells;
-    for (const QModelIndex &index : view->selectionModel()->selectedIndexes())
-        cells.append({index, modelIndexPath(index)});
-    std::sort(cells.begin(), cells.end(), [](const SelectedCell &left, const SelectedCell &right) {
-        if (left.path != right.path) {
-            return std::lexicographical_compare(left.path.cbegin(), left.path.cend(),
-                                                right.path.cbegin(), right.path.cend());
-        }
-        return left.index.column() < right.index.column();
-    });
-
-    QStringList lines;
-    QStringList fields;
-    QList<int> rowPath;
-    for (const SelectedCell &cell : cells) {
-        if (!fields.isEmpty() && cell.path != rowPath) {
-            lines.append(fields.join(QLatin1Char('\t')));
-            fields.clear();
-        }
-        rowPath = cell.path;
-        QString field = cell.index.data(Qt::DisplayRole).toString();
-        if (cells.size() > 1) {
-            field.replace(QLatin1Char('\t'), QLatin1Char(' '));
-            field.replace(QLatin1Char('\r'), QLatin1Char(' '));
-            field.replace(QLatin1Char('\n'), QLatin1Char(' '));
-        }
-        fields.append(field);
-    }
-    if (!fields.isEmpty())
-        lines.append(fields.join(QLatin1Char('\t')));
-    return lines.join(QLatin1Char('\n'));
+    static const Value empty;
+    const auto* result = JsonUtil::find(parent, key);
+    return result ? *result : empty;
 }
 
-QUrl researchUrl(const QModelIndex &index)
+const Object& object(const Value& value)
 {
-    if (!index.isValid())
-        return {};
-    const QUrl url(index.siblingAtColumn(0).data(Qt::UserRole).toString());
-    if (!url.isValid() || url.scheme() != QStringLiteral("https") || url.host().isEmpty() || !url.userInfo().isEmpty())
-        return {};
-    return url;
+    static const Object empty;
+    const auto* result = asObject(value);
+    return result ? *result : empty;
 }
 
-QString fieldLabel(QString key)
+const Object& child(const Object& parent, std::string_view key)
 {
-    static const QHash<QString, QString> labels{
-        {"dns_names", "SANs"}, {"not_after", "NotAfter"}, {"not_before", "NotBefore"},
-        {"ocsp_stapled", "OCSP stapled"}, {"sct_count", "SCT count"}, {"http3", "Alt-Svc HTTP/3"},
-        {"hsts_max_age", "HSTS max age"}, {"hsts_include_subdomains", "HSTS includeSubDomains"},
-        {"hsts_preload", "HSTS preload"}, {"alt_svc", "Alt-Svc"}, {"starttls", "STARTTLS"},
-        {"mta_sts", "MTA-STS"}, {"mta_sts_policy", "MTA-STS policy"}, {"null_mx", "Null MX"},
-        {"spf", "SPF"}, {"dmarc", "DMARC"}, {"tlsa", "TLSA"}, {"tls_rpt", "TLS-RPT"},
-        {"fcrdns", "FCrDNS"}, {"origin_asn", "Origin ASN"}, {"rpki_status", "RPKI status"},
-        {"ipv6_available", "IPv6 available"}, {"parent_ns", "Parent NS"}, {"soa_serials", "SOA serials"},
-        {"tcp_failures", "TCP failures"}, {"weak_ds_digests", "Weak DS digests"}, {"cds_consistency", "CDS consistency"},
-        {"max_nsec3_iterations", "Max NSEC3 iterations"}, {"excessive_nsec3_iterations", "Excessive NSEC3 iterations"},
-        {"ds_data", "DS data"}, {"key_data", "DNSKEY data"}, {"alpn", "ALPN"}
-    };
-    if (labels.contains(key))
-        return labels.value(key);
-    key.replace('_', ' ');
-    if (!key.isEmpty())
-        key[0] = key.at(0).toUpper();
-    return key;
-}
+    return object(field(parent, key));
 }
 
-namespace ReportView {
-QString details(const QJsonValue &value)
+const Array& array(const Object& parent, std::string_view key)
 {
-    QStringList lines;
-    if (value.isObject()) {
-        const auto fields = value.toObject();
-        for (auto it = fields.begin(); it != fields.end(); ++it)
-            lines << fieldLabel(it.key()) + " = " + details(it.value());
-    } else if (value.isArray()) {
-        for (const auto &entry : value.toArray())
-            lines << details(entry);
-        return lines.join(!value.toArray().isEmpty() && value.toArray().first().isObject() ? "\n—\n" : ", ");
-    } else {
-        return value.toVariant().toString();
-    }
-    return lines.join('\n');
+    static const Array empty;
+    const auto* result = getArray(parent, key);
+    return result ? *result : empty;
 }
 
-QJsonArray findings(const QJsonObject &report)
+std::int64_t integer(const Object& obj, std::string_view key)
 {
-    auto result = report["findings"].toArray();
-    const auto dns = reportDNS(report);
-    const QList<QJsonObject> sources{report["diagnosis"].toObject(), report["investigation"].toObject(),
-        dns["dnssec_hygiene"].toObject(), dns["delegation_health"].toObject(),
-        report["diagnosis"].toObject()["delegation"].toObject()["delegation_health"].toObject()};
-    for (const auto &source : sources) {
-        for (const auto &finding : source["findings"].toArray()) {
-            if (!result.contains(finding))
-                result.append(finding);
-        }
-    }
+    if (auto n = getInt64(obj, key))
+        return *n;
+    const auto n = getNumberOr(obj, key);
+    return n >= -0x1p63 && n < 0x1p63 && n == std::trunc(n) ? static_cast<std::int64_t>(n) : 0;
+}
+
+std::string number(const Object& obj, std::string_view key)
+{
+    return std::to_string(integer(obj, key));
+}
+
+Row row(std::initializer_list<std::string> values)
+{
+    Row result;
+    result.cells.reserve(values.size());
+    for (const auto& text : values)
+        result.cells.push_back({text});
     return result;
 }
 
-QJsonObject reportDNS(const QJsonObject &report)
+Row group(std::string label, bool selectable = true, bool expanded = true)
 {
-    QJsonObject dns = report.value(QStringLiteral("dns")).toObject();
-    if (dns.isEmpty())
-        dns = report.value(QStringLiteral("diagnosis")).toObject().value(QStringLiteral("dns")).toObject();
-    return dns;
+    auto result = row({label, ""});
+    result.isGroup = true;
+    result.cells.front().bold = true;
+    result.selectable = selectable;
+    result.expanded = expanded;
+    return result;
 }
 
-QJsonArray operationRecords(const QJsonObject &dns)
+void addValue(Row& parent, const std::string& label, const std::string& text)
 {
-    QJsonArray records;
-    QHash<QString, int> indexes;
-    const auto append = [&records, &indexes](const QJsonArray &values) {
-        for (const QJsonValue &value : values) {
-            const QJsonObject record = value.toObject();
-            QString name = record.value(QStringLiteral("name")).toString().trimmed().toLower();
-            while (name.endsWith(QLatin1Char('.')))
-                name.chop(1);
-            const QString key = name + QLatin1Char('\0')
-                + record.value(QStringLiteral("type")).toString().trimmed().toUpper() + QLatin1Char('\0')
-                + record.value(QStringLiteral("value")).toString();
-            const auto existing = indexes.constFind(key);
-            if (existing != indexes.cend()) {
-                const int index = existing.value();
-                if (record.value(QStringLiteral("ttl")).toInt() > records.at(index).toObject().value(QStringLiteral("ttl")).toInt())
-                    records.replace(index, record);
-                continue;
-            }
-            indexes.insert(key, records.size());
-            records.append(record);
+    if (!trimAscii(text).empty())
+        parent.children.push_back(row({label, text}));
+}
+
+Row registrationGroup(const Object& info, const Object& query)
+{
+    auto result = group("Registration");
+    addValue(result, "Name", getStringOr(info, "name", getStringOr(query, "canonical")));
+    addValue(result, "Unicode name", getStringOr(info, "unicode_name"));
+    addValue(result, "Handle", getStringOr(info, "handle"));
+    addValue(result, "Registrar", getStringOr(info, "registrar"));
+    addValue(result, "Registrar IANA ID", details(field(info, "registrar_iana_id")));
+    addValue(result, "Redactions", details(field(info, "redactions")));
+    addValue(result, "RDAP secure DNS", details(field(info, "secure_dns")));
+    addValue(result, "Parent links", joined(field(info, "parent_links")));
+    for (auto key : {"start_address", "end_address", "country", "asn_type"})
+        addValue(result, fieldLabel(key), details(field(info, key)));
+    addValue(result, "Registry", getStringOr(info, "registry"));
+    addValue(result, "Status", joined(field(info, "status")));
+    addValue(result, "DNSSEC", getStringOr(info, "dnssec"));
+    addValue(result, "Network", getStringOr(info, "network_type"));
+    addValue(result, "CIDR", joined(field(info, "cidr")));
+    addValue(result, "ASN", details(field(info, "asn")));
+    addValue(result, "ASN name", getStringOr(info, "asn_name"));
+    return result;
+}
+
+Rows registrationRows(const Object& result, const Object& query, const std::string& retrieved)
+{
+    const auto& info = child(result, "object");
+    Rows rows{registrationGroup(info, query)};
+    auto timeline = group("Timeline");
+    for (const auto& [action, date] : ReportView::consolidatedEvents(array(info, "events")))
+        addValue(timeline, action, date);
+    if (!timeline.children.empty())
+        rows.push_back(std::move(timeline));
+
+    const auto& servers = array(info, "nameservers");
+    if (!servers.empty()) {
+        auto names = group("Nameservers");
+        for (const auto& server : servers)
+            names.children.push_back(row({std::string(asString(server).value_or("")), ""}));
+        rows.push_back(std::move(names));
+    }
+    const auto& route = child(result, "route");
+    auto source = group("Source");
+    addValue(source, "Protocol", toUpperAscii(getStringOr(route, "protocol")));
+    addValue(source, "Authority", getStringOr(route, "endpoint"));
+    addValue(source, "Discovery", getStringOr(route, "discovery_source"));
+    addValue(source, "Reason", getStringOr(route, "reason"));
+    addValue(source, "Retrieved", retrieved);
+    rows.push_back(std::move(source));
+
+    const auto& notices = array(info, "notices");
+    if (!notices.empty()) {
+        auto entries = group("Notices (" + std::to_string(notices.size()) + ")", true, false);
+        for (const auto& notice : notices) {
+            auto entry = row({getStringOr(object(notice), "title"), ""});
+            entry.expanded = false;
+            addValue(entry, "Description", joined(field(object(notice), "description")));
+            addValue(entry, "Links", joined(field(object(notice), "links")));
+            entries.children.push_back(std::move(entry));
         }
-    };
-    append(dns.value(QStringLiteral("inventory")).toObject().value(QStringLiteral("records")).toArray());
-    append(dns.value(QStringLiteral("transfer")).toObject().value(QStringLiteral("records")).toArray());
-    for (const QJsonValue &messageValue : dns.value(QStringLiteral("messages")).toArray()) {
-        const QJsonObject message = messageValue.toObject();
-        append(message.value(QStringLiteral("answer")).toArray());
-        append(message.value(QStringLiteral("authority")).toArray());
-        append(message.value(QStringLiteral("additional")).toArray());
+        rows.push_back(std::move(entries));
     }
-    for (const QJsonValue &remoteValue : dns.value(QStringLiteral("remote")).toArray())
-        append(remoteValue.toObject().value(QStringLiteral("answers")).toArray());
-    return records;
+    return rows;
 }
 
-}
+struct Bucket {
+    std::string_view key;
+    const char* label;
+};
 
-using namespace ReportView;
+constexpr Bucket buckets[] = {
+    {"platform", "Web platform"}, {"commerce", "Commerce"}, {"extensions", "Plugins and forms"},
+    {"themes", "Theme"}, {"optimization", "Optimization"}, {"server", "Server / edge"},
+    {"hosting", "Hosting"}, {"network", "Network owner"}, {"dns", "DNS provider"},
+    {"mail", "Mail"}, {"analytics_security", "Analytics / security"}, {"other", "Other"}
+};
 
-namespace {
-QString comparisonQueryKey(const QJsonObject &value)
+std::size_t bucketIndex(const Object& component)
 {
-    return value.value(QStringLiteral("name")).toString().trimmed().toLower() + QLatin1Char('\0')
-        + value.value(QStringLiteral("type")).toString().trimmed().toUpper() + QLatin1Char('\0')
-        + value.value(QStringLiteral("class")).toString().trimmed().toUpper();
+    auto key = ReportView::technologyGroupKey(component);
+    if (key == "web_application" || key == "framework")
+        key = "platform";
+    else if (key == "web_server" || key == "edge")
+        key = "server";
+    else if (key == "analytics" || key == "security")
+        key = "analytics_security";
+    const auto category = toLowerAscii(trimAscii(getStringOr(component, "category")));
+    for (std::size_t i = 0; i < std::size(buckets); ++i)
+        if (buckets[i].key == key || buckets[i].key == category)
+            return i;
+    return std::size(buckets) - 1;
 }
 
-QString comparisonKey(const QJsonObject &value)
+Row technologySummary(const Object& investigation)
 {
-    return value.value(QStringLiteral("resolver")).toString() + QLatin1Char('\0')
-        + comparisonQueryKey(value);
-}
-
-QString differenceDetails(const QJsonObject &difference)
-{
-    QStringList details;
-    const QString missing = joined(difference.value(QStringLiteral("missing")));
-    const QString extra = joined(difference.value(QStringLiteral("extra")));
-    if (!missing.isEmpty())
-        details.append(QObject::tr("Missing: %1").arg(missing));
-    if (!extra.isEmpty())
-        details.append(QObject::tr("Extra: %1").arg(extra));
-    return details.join(QStringLiteral(" · "));
-}
-
-QString comparisonDetails(const QJsonObject &message)
-{
-    QStringList values;
-    for (const QString &value : {message.value(QStringLiteral("rcode")).toString(),
-                                 message.value(QStringLiteral("transport")).toString().toUpper(),
-                                 message.value(QStringLiteral("dnssec")).toString()}) {
-        if (!value.isEmpty())
-            values.append(value);
-    }
-    const double duration = message.value(QStringLiteral("duration_ns")).toDouble();
-    if (duration > 0)
-        values.append(QStringLiteral("%1 ms").arg(duration / 1000000.0, 0, 'f', 1));
-    return values.join(QStringLiteral(" · "));
-}
-
-QString compactEventAction(QString action)
-{
-    action = action.trimmed().toLower();
-    action.remove(QLatin1Char(' '));
-    action.remove(QLatin1Char('-'));
-    action.remove(QLatin1Char('_'));
-    action.remove(QLatin1Char('.'));
-    return action;
-}
-
-QString eventActionClass(const QString &action)
-{
-    const QString key = compactEventAction(action);
-    if (key == QStringLiteral("registration") || key == QStringLiteral("registered")
-        || key == QStringLiteral("creation") || key == QStringLiteral("created")
-        || key == QStringLiteral("registrarregistration"))
-        return QStringLiteral("registration");
-    if (key == QStringLiteral("expiration") || key == QStringLiteral("expiry")
-        || key == QStringLiteral("expires") || key == QStringLiteral("registryexpiration")
-        || key == QStringLiteral("registryexpiry") || key == QStringLiteral("registrarexpiration"))
-        return QStringLiteral("expiration");
-    if (key == QStringLiteral("lastchanged") || key == QStringLiteral("lastupdate")
-        || key == QStringLiteral("updated") || key == QStringLiteral("changed"))
-        return QStringLiteral("lastchanged");
-    if (key == QStringLiteral("lastupdateofrdapdatabase") || key == QStringLiteral("rdapdatabaseupdated"))
-        return QStringLiteral("rdapupdated");
-    return key;
-}
-
-QString canonicalEventAction(const QString &actionClass)
-{
-    if (actionClass == QStringLiteral("registration"))
-        return QStringLiteral("registration");
-    if (actionClass == QStringLiteral("expiration"))
-        return QStringLiteral("expiration");
-    if (actionClass == QStringLiteral("lastchanged"))
-        return QStringLiteral("last changed");
-    if (actionClass == QStringLiteral("rdapupdated"))
-        return QStringLiteral("RDAP database updated");
-    return {};
-}
-
-QString eventDateKey(const QString &date)
-{
-    const QString value = date.trimmed();
-    QDateTime parsed = QDateTime::fromString(value, Qt::ISODateWithMs);
-    if (!parsed.isValid())
-        parsed = QDateTime::fromString(value, Qt::ISODate);
-    if (parsed.isValid()) {
-        int zoneStart = value.size();
-        if (value.endsWith(QLatin1Char('Z'), Qt::CaseInsensitive))
-            --zoneStart;
-        else if (value.size() >= 6 && (value.at(value.size() - 6) == QLatin1Char('+') || value.at(value.size() - 6) == QLatin1Char('-')))
-            zoneStart -= 6;
-        QString fraction = QStringLiteral("0");
-        const int dot = value.lastIndexOf(QLatin1Char('.'), zoneStart - 1);
-        if (dot >= 0) {
-            const QString candidate = value.mid(dot + 1, zoneStart - dot - 1);
-            bool digitsOnly = !candidate.isEmpty();
-            for (const QChar character : candidate)
-                digitsOnly = digitsOnly && character.isDigit();
-            if (digitsOnly) {
-                fraction = candidate;
-                while (fraction.endsWith(QLatin1Char('0')) && fraction.size() > 1)
-                    fraction.chop(1);
-            }
-        }
-        return QString::number(parsed.toSecsSinceEpoch()) + QLatin1Char('.') + fraction;
-    }
-    return value.toLower();
-}
-
-QList<QPair<QString, QString>> consolidatedEvents(const QJsonArray &values)
-{
-    QList<QPair<QString, QString>> unique;
-    QHash<QString, int> semanticIndexes;
-    for (const QJsonValue &value : values) {
-        const QJsonObject event = value.toObject();
-        QString action = event.value(QStringLiteral("action")).toString().trimmed();
-        const QString date = event.value(QStringLiteral("date")).toString().trimmed();
-        if (action.isEmpty() && date.isEmpty())
+    std::array<Strings, std::size(buckets)> names;
+    std::array<std::set<std::string>, std::size(buckets)> seen;
+    for (const auto& value : array(investigation, "components")) {
+        const auto& component = object(value);
+        const auto confidence = toLowerAscii(trimAscii(getStringOr(component, "confidence")));
+        const auto name = trimAscii(getStringOr(component, "name"));
+        if (name.empty() || (confidence != "high" && confidence != "medium"))
             continue;
-        const QString actionClass = eventActionClass(action);
-        const QString key = actionClass + QLatin1Char('\0') + eventDateKey(date);
-        const auto existing = semanticIndexes.constFind(key);
-        if (existing != semanticIndexes.cend()) {
-            const QString canonical = canonicalEventAction(actionClass);
-            if (!canonical.isEmpty())
-                unique[existing.value()].first = canonical;
-            continue;
-        }
-        semanticIndexes.insert(key, unique.size());
-        unique.append(qMakePair(action, date));
+        const auto i = bucketIndex(component);
+        if (seen[i].insert(ReportView::caseFold(name)).second)
+            names[i].push_back(name);
     }
-
-    QList<QPair<QString, QString>> rows;
-    QStringList selectedDateKeys;
-    QHash<QString, int> rowIndexes;
-    for (const auto &event : unique) {
-        const QString actionClass = eventActionClass(event.first);
-        const QString canonical = canonicalEventAction(actionClass);
-        const QString action = !canonical.isEmpty() ? canonical : (event.first.isEmpty() ? QStringLiteral("Event") : event.first);
-        const QString date = event.second.isEmpty() ? QStringLiteral("unknown") : event.second;
-        const QString actionKey = actionClass.isEmpty() ? compactEventAction(action) : actionClass;
-        const auto existing = rowIndexes.constFind(actionKey);
-        if (existing == rowIndexes.cend()) {
-            rowIndexes.insert(actionKey, rows.size());
-            rows.append(qMakePair(action, date));
-            selectedDateKeys.append(eventDateKey(date));
+    auto summary = group("Technology & infrastructure");
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto& list = names[i];
+        if (list.empty())
             continue;
+        auto display = joinStrings({list.begin(), list.begin() + std::min<std::size_t>(3, list.size())}, ", ");
+        if (list.size() > 3)
+            display += " +" + std::to_string(list.size() - 3);
+        auto entry = row({buckets[i].label, display});
+        entry.cells[1].tooltip = joinStrings(list, "\n");
+        summary.children.push_back(std::move(entry));
+    }
+    if (summary.children.empty())
+        addValue(summary, "Profile", getStringOr(investigation, "summary"));
+    return summary;
+}
+
+Row homepageGroup(const Object& home)
+{
+    const auto& assets = child(home, "assets");
+    const auto& meta = child(home, "metadata");
+    const auto& security = child(home, "security");
+    const auto& access = child(home, "accessibility");
+    auto result = group("Homepage observations");
+    Strings parts{number(home, "status"), getStringOr(home, "http_version"),
+                  getStringOr(home, "content_encoding"), ReportView::byteCount(integer(home, "decoded_bytes"))};
+    std::erase(parts, "");
+    addValue(result, "Response", joinStrings(parts, " · "));
+    const bool markup = getBoolOr(home, "markup_analyzed");
+    if (markup) {
+        addValue(result, "Delivery", "HTML " + getStringOr(home, "html_minification") + " · "
+            + number(assets, "scripts") + " scripts (" + number(assets, "potentially_blocking_scripts")
+            + " potentially blocking) · " + number(assets, "stylesheets") + " styles · "
+            + number(assets, "third_party_origin_total") + " third-party origins");
+        addValue(result, "SEO basics", "title " + yesNo(getBoolOr(meta, "title"))
+            + " · description " + yesNo(getBoolOr(meta, "meta_description"))
+            + " · canonical " + yesNo(!getStringOr(meta, "canonical_url").empty())
+            + " · viewport " + yesNo(getBoolOr(meta, "viewport")) + " · H1 " + number(meta, "h1_count")
+            + " · JSON-LD " + number(meta, "structured_data"));
+    } else {
+        addValue(result, "Markup", "Not analyzed; only response-header observations are available.");
+    }
+    int count = 0;
+    for (auto key : {"hsts", "csp", "frame_protection", "no_sniff", "referrer_policy", "permissions_policy"})
+        count += getBoolOr(security, key);
+    addValue(result, "Security headers", std::to_string(count) + " of 6 observed · HTTPS "
+        + yesNo(getBoolOr(security, "https")) + " · mixed-content references "
+        + number(security, "mixed_content_references"));
+    if (markup)
+        addValue(result, "Accessibility markers", "language " + yesNo(getBoolOr(access, "language"))
+            + " · missing alt " + number(access, "images_missing_alt") + "/" + number(assets, "images")
+            + " · unlabeled controls " + number(access, "form_controls_missing_label") + "/"
+            + number(access, "form_controls"));
+    return result;
+}
+
+Rows overviewRows(const Object& report)
+{
+    const auto& registration = child(report, "registration");
+    const auto& subject = child(report, "subject");
+    const auto observed = getStringOr(report, "observed_at");
+    Rows rows;
+    if (registration.empty()) {
+        auto operation = group("Operation");
+        addValue(operation, "Target", getStringOr(subject, "canonical"));
+        addValue(operation, "Action", getStringOr(report, "operation"));
+        addValue(operation, "Retrieved", observed);
+        rows.push_back(std::move(operation));
+    } else {
+        rows = registrationRows(registration, subject, observed);
+    }
+    const auto& investigation = child(report, "investigation");
+    if (!investigation.empty()) {
+        auto summary = technologySummary(investigation);
+        if (!summary.children.empty())
+            rows.insert(rows.begin() + 1, std::move(summary));
+        const auto& home = child(investigation, "homepage");
+        if (!home.empty())
+            rows.insert(rows.begin() + std::min<std::size_t>(2, rows.size()), homepageGroup(home));
+    }
+    auto hygiene = child(ReportView::reportDNS(report), "dnssec_hygiene");
+    hygiene.erase("findings");
+    if (!hygiene.empty()) {
+        auto section = group("DNSSEC hygiene");
+        for (const auto& [key, value] : hygiene)
+            addValue(section, fieldLabel(key), details(value));
+        rows.push_back(std::move(section));
+    }
+    return rows;
+}
+
+Rows dnsRows(const Object& dns)
+{
+    Rows rows;
+    for (const auto& value : ReportView::operationRecords(dns)) {
+        const auto& record = object(value);
+        auto entry = row({getStringOr(record, "type"), getStringOr(record, "name"),
+                          number(record, "ttl"), getStringOr(record, "value")});
+        entry.cells[2].sortInt = integer(record, "ttl");
+        rows.push_back(std::move(entry));
+    }
+    return rows;
+}
+
+std::string queryLabel(const Object& message)
+{
+    return trimAscii(getStringOr(message, "name") + " " + getStringOr(message, "type"));
+}
+
+using Differences = std::map<std::string, const Object*>;
+
+Row comparisonRow(const Object& message, bool comparable, Differences& queries, Differences& legacy)
+{
+    const auto resolver = getStringOr(message, "resolver");
+    auto difference = queries.extract(ReportView::comparisonKey(message));
+    if (!difference || difference.mapped()->empty())
+        difference = legacy.extract(resolver);
+    const auto query = queryLabel(message);
+    const auto error = getStringOr(message, "error");
+    if (!error.empty())
+        return row({query, resolver, "Failed", error});
+    if (difference && !difference.mapped()->empty())
+        return row({query, resolver, "Different", ReportView::differenceDetails(*difference.mapped())});
+    return row({query, resolver, comparable ? "Agrees" : "Single response",
+                ReportView::comparisonDetails(message)});
+}
+
+Rows comparisonRows(const Object& dns)
+{
+    const auto& differences = array(dns, "differences");
+    if (getStringOr(dns, "mode") != "compare" && differences.empty()
+        && !dns.contains("consensus_groups") && !dns.contains("consensus_split"))
+        return {};
+
+    Differences queries, legacy;
+    for (const auto& value : differences) {
+        const auto& diff = object(value);
+        if (getStringOr(diff, "name").empty())
+            legacy[getStringOr(diff, "resolver")] = &diff;
+        else
+            queries[ReportView::comparisonKey(diff)] = &diff;
+    }
+    const auto& messages = array(dns, "messages");
+    std::map<std::string, std::set<std::string>> usable;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const auto& message = object(messages[i]);
+        if (!trimAscii(getStringOr(message, "error")).empty())
+            continue;
+        const auto resolver = trimAscii(getStringOr(message, "resolver"));
+        usable[ReportView::comparisonQueryKey(message)].insert(resolver.empty() ? "#" + std::to_string(i) : resolver);
+    }
+    Rows rows;
+    for (const auto& value : messages) {
+        const auto& message = object(value);
+        const bool comparable = usable[ReportView::comparisonQueryKey(message)].size() >= 2;
+        rows.push_back(comparisonRow(message, comparable, queries, legacy));
+    }
+    for (const auto* remaining : {&queries, &legacy})
+        for (const auto& [key, diff] : *remaining)
+            rows.push_back(row({queryLabel(*diff), getStringOr(*diff, "resolver"), "Different",
+                                ReportView::differenceDetails(*diff)}));
+
+    for (const auto& value : array(dns, "consensus_groups")) {
+        const auto& entry = object(value);
+        rows.push_back(row({getStringOr(entry, "name") + " " + getStringOr(entry, "type"),
+            joined(field(entry, "resolvers")), getBoolOr(entry, "selected") ? "Selected consensus" : "Consensus group",
+            details(field(entry, "answers"))}));
+    }
+    if (dns.contains("consensus_split") || dns.contains("consensus_answers"))
+        rows.push_back(row({"Consensus", "", getBoolOr(dns, "consensus_split") ? "Split" : "United",
+                            details(field(dns, "consensus_answers"))}));
+    if (rows.empty())
+        rows.push_back(row({"", "All resolvers", "No comparable responses",
+                            "At least two successful resolver responses are required to compare answers."}));
+    return rows;
+}
+
+Rows delegationRows(const Object& report)
+{
+    const auto& dns = ReportView::reportDNS(report);
+    const auto& diagnosis = child(child(report, "diagnosis"), "delegation");
+    const auto& delegation = diagnosis.empty() ? dns : diagnosis;
+    Rows rows;
+    for (const auto& value : array(delegation, "trace")) {
+        const auto& hop = object(value);
+        rows.push_back(row({std::to_string(rows.size() + 1), getStringOr(hop, "zone"), getStringOr(hop, "server"),
+            getStringOr(hop, "error", getStringOr(hop, "rcode")), joined(field(hop, "nameservers")),
+            joined(field(hop, "addresses"))}));
+    }
+    auto health = child(getObject(delegation, "delegation_health") ? delegation : dns, "delegation_health");
+    health.erase("findings");
+    if (!health.empty()) {
+        auto summary = health;
+        for (auto key : {"zone", "lame_servers", "child_ns", "addresses"})
+            summary.erase(key);
+        rows.push_back(row({"Health", getStringOr(health, "zone"), joined(field(health, "lame_servers")),
+            details(summary), joined(field(health, "child_ns")), details(field(health, "addresses"))}));
+    }
+    return rows;
+}
+
+std::string reachability(const Object& probe)
+{
+    return getBoolOr(probe, "reachable") ? "Reachable" : "Failed";
+}
+
+Rows serviceRows(const Object& report)
+{
+    Rows rows;
+    const auto& diagnosis = child(report, "diagnosis");
+    const auto domain = getStringOr(diagnosis, "domain");
+    for (const auto& [key, policy] : child(diagnosis, "policies"))
+        rows.push_back(row({fieldLabel(key), domain, "Published", details(policy)}));
+    for (auto key : {"spf", "dmarc", "tlsa", "null_mx", "mta_sts"})
+        if (diagnosis.contains(key))
+            rows.push_back(row({fieldLabel(key), domain, "Analysis", details(field(diagnosis, key))}));
+    for (const auto* probes : {&array(ReportView::reportDNS(report), "remote"), &array(diagnosis, "remote_probes")}) {
+        for (const auto& value : *probes) {
+            const auto& probe = object(value);
+            rows.push_back(row({"Globalping", getStringOr(probe, "location"),
+                getStringOr(probe, "error", getStringOr(probe, "status")), details(value)}));
         }
-        const int index = existing.value();
-        const QString dateKey = eventDateKey(date);
-        const bool preferEarlier = actionClass == QStringLiteral("registration");
-        const bool replace = preferEarlier ? dateKey < selectedDateKeys[index] : dateKey > selectedDateKeys[index];
-        if (replace) {
-            rows[index].second = date;
-            selectedDateKeys[index] = dateKey;
+    }
+    for (const auto& value : array(diagnosis, "reachability")) {
+        const auto& probe = object(value);
+        rows.push_back(row({"Network", getStringOr(probe, "address"), reachability(probe), getStringOr(probe, "error")}));
+    }
+    for (const auto& value : array(diagnosis, "http")) {
+        const auto& probe = object(value);
+        rows.push_back(row({"HTTP", getStringOr(probe, "url"), getStringOr(probe, "error", number(probe, "status")),
+                            details(value)}));
+    }
+    for (const auto& value : array(diagnosis, "tls")) {
+        const auto& probe = object(value);
+        rows.push_back(row({"TLS", getStringOr(probe, "server_name"),
+                            getBoolOr(probe, "verified") ? "Verified" : "Failed", details(value)}));
+    }
+    for (const auto& value : array(diagnosis, "mail")) {
+        const auto& probe = object(value);
+        rows.push_back(row({"SMTP", getStringOr(probe, "host"), reachability(probe), details(value)}));
+    }
+    for (const auto& value : array(diagnosis, "services")) {
+        const auto& probe = object(value);
+        rows.push_back(row({getStringOr(probe, "source"), getStringOr(probe, "target") + ":" + number(probe, "port"),
+                            reachability(probe), getStringOr(probe, "name")}));
+    }
+    for (const auto& value : array(diagnosis, "path")) {
+        const auto& hop = object(value);
+        rows.push_back(row({"Path hop " + number(hop, "hop"), getStringOr(hop, "address"),
+                            getBoolOr(hop, "reached") ? "Destination" : "Transit", getStringOr(hop, "error")}));
+    }
+    return rows;
+}
+
+Rows contactRows(const Object& registration)
+{
+    Rows rows;
+    std::deque<const Array*> pending{&array(child(registration, "object"), "entities")};
+    while (!pending.empty()) {
+        const auto& entities = *pending.front();
+        pending.pop_front();
+        for (const auto& value : entities) {
+            const auto& entity = object(value);
+            if (const auto* nested = getArray(entity, "entities"))
+                pending.push_back(nested);
+            rows.push_back(row({joined(field(entity, "roles")), getStringOr(entity, "name"),
+                getStringOr(entity, "handle"), getStringOr(entity, "email"), getStringOr(entity, "phone"),
+                getStringOr(entity, "organization"), joined(field(entity, "address")), details(field(entity, "public_ids"))}));
         }
     }
     return rows;
 }
 
-bool jsonArrayContains(const QJsonArray &values, const QString &candidate)
+Rows errorRows(const Object& report)
 {
-    for (const QJsonValue &value : values) {
-        if (value.toString().compare(candidate, Qt::CaseInsensitive) == 0)
-            return true;
+    Rows rows;
+    for (const auto& value : array(report, "errors")) {
+        const auto& error = object(value);
+        rows.push_back(row({getStringOr(error, "operation"), getStringOr(error, "kind"), getStringOr(error, "message")}));
     }
-    return false;
+    return rows;
 }
 
-QString technologyGroupKey(const QJsonObject &component)
+Rows findingRows(const Object& report)
 {
-    const QJsonArray traits = component.value(QStringLiteral("traits")).toArray();
-    if (jsonArrayContains(traits, QStringLiteral("WordPress themes")))
-        return QStringLiteral("themes");
-    if (jsonArrayContains(traits, QStringLiteral("Ecommerce")))
-        return QStringLiteral("commerce");
-    if (jsonArrayContains(traits, QStringLiteral("Caching")) || jsonArrayContains(traits, QStringLiteral("Performance")))
-        return QStringLiteral("optimization");
-    if (jsonArrayContains(traits, QStringLiteral("WordPress plugins"))
-        || jsonArrayContains(traits, QStringLiteral("Form builders"))
-        || jsonArrayContains(traits, QStringLiteral("Page builders")))
-        return QStringLiteral("extensions");
-    return component.value(QStringLiteral("category")).toString().trimmed().toLower();
+    Rows rows;
+    for (auto& value : ReportView::findings(report)) {
+        const auto& finding = object(value);
+        auto entry = row({toUpperAscii(getStringOr(finding, "severity")), getStringOr(finding, "title"),
+                          getStringOr(finding, "summary")});
+        entry.cells[0].userData = std::move(value);
+        rows.push_back(std::move(entry));
+    }
+    return rows;
 }
 
-QString technologyGroupLabel(const QString &key)
+Rows relatedRows(const Object& investigation)
 {
-    if (key == QStringLiteral("web_application"))
-        return QObject::tr("Web applications");
-    if (key == QStringLiteral("framework"))
-        return QObject::tr("Frameworks");
-    if (key == QStringLiteral("extensions"))
-        return QObject::tr("Plugins and forms");
-    if (key == QStringLiteral("commerce"))
-        return QObject::tr("Commerce");
-    if (key == QStringLiteral("themes"))
-        return QObject::tr("Themes");
-    if (key == QStringLiteral("optimization"))
-        return QObject::tr("Optimization");
-    QString label = key;
-    label.replace(QLatin1Char('_'), QLatin1Char(' '));
-    if (!label.isEmpty())
-        label[0] = label.at(0).toUpper();
-    return label;
+    Rows rows;
+    for (const auto& value : array(investigation, "related")) {
+        const auto& obs = object(value);
+        Strings sources{trimAscii(getStringOr(obs, "provider")), trimAscii(getStringOr(obs, "source"))};
+        std::erase(sources, "");
+        if (sources.size() == 2 && sources[0] == sources[1])
+            sources.pop_back();
+        rows.push_back(row({getStringOr(obs, "hostname"), getStringOr(obs, "address"),
+            getStringOr(obs, "first_seen"), getStringOr(obs, "last_seen"), toUpperAscii(getStringOr(obs, "current")),
+            joined(field(obs, "current_values")), joinStrings(sources, " · "), details(field(obs, "asn")),
+            getStringOr(obs, "record_type")}));
+    }
+    return rows;
 }
 
-QString yesNo(bool value)
+std::string relatedTooltip(const Object& investigation)
 {
-    return value ? QObject::tr("yes") : QObject::tr("no");
+    const auto count = array(investigation, "related").size();
+    const auto total = integer(investigation, "related_total");
+    if (std::cmp_greater(total, count))
+        return "Showing " + std::to_string(count) + " of " + std::to_string(total)
+            + " passive observations. These are not ownership claims.";
+    return "Passive observations are historical provider data, not ownership claims.";
 }
 
-QString byteCount(int value)
+std::string componentName(const Object& component)
 {
-    if (value >= 1024 * 1024)
-        return QObject::tr("%1 MiB").arg(double(value) / (1024.0 * 1024.0), 0, 'f', 1);
-    if (value >= 1024)
-        return QObject::tr("%1 KiB").arg(double(value) / 1024.0, 0, 'f', 1);
-    return QObject::tr("%1 B").arg(value);
+    auto name = getStringOr(component, "name");
+    const auto version = getStringOr(component, "version");
+    if (!version.empty())
+        name += " " + version;
+    return name;
 }
 
-}
-
-ResultWidget::ResultWidget(QWidget *parent)
-    : QWidget(parent)
-    , m_tabs(new QTabWidget(this))
-    , m_overview(new QTreeWidget(this))
-    , m_dns(new QTableWidget(this))
-    , m_compare(new QTableWidget(this))
-    , m_delegation(new QTableWidget(this))
-    , m_services(new QTableWidget(this))
-    , m_findings(new QTableWidget(this))
-    , m_stack(new QTreeWidget(this))
-    , m_stackPage(new QWidget(this))
-    , m_stackSplitter(new QSplitter(Qt::Vertical, m_stackPage))
-    , m_stackDetailTitle(new QLabel(m_stackPage))
-    , m_stackDetailSummary(new QLabel(m_stackPage))
-    , m_evidence(new QTableWidget(m_stackPage))
-    , m_research(new QTreeWidget(this))
-    , m_researchPage(new QWidget(this))
-    , m_openResearch(new QPushButton(tr("Open selected"), m_researchPage))
-    , m_copyResearch(new QPushButton(tr("Copy link"), m_researchPage))
-    , m_related(new QTableWidget(this))
-    , m_errors(new QTableWidget(this))
-    , m_contacts(new QTableWidget(this))
-    , m_rawSource(new QComboBox(this))
-    , m_rawText(new QPlainTextEdit(this))
-    , m_emptyLabel(new QLabel(tr("Enter a domain, IP address, ASN, or URL to begin."), this))
-    , m_lastSelectionView(nullptr)
+Rows stackRows(const Object& investigation)
 {
-    m_emptyLabel->setAlignment(Qt::AlignCenter);
-    m_emptyLabel->setWordWrap(true);
+    Rows rows;
+    std::map<std::string, std::size_t> groups;
+    for (const auto& value : array(investigation, "components")) {
+        const auto& component = object(value);
+        const auto key = ReportView::technologyGroupKey(component);
+        const auto [it, inserted] = groups.emplace(key, rows.size());
+        if (inserted)
+            rows.push_back(group(ReportView::technologyGroupLabel(key), false));
+        auto role = getStringOr(component, "role");
+        const auto parent = getStringOr(component, "parent");
+        if (!parent.empty())
+            role = role.empty() ? parent : role + " · " + parent;
+        auto entry = row({"", componentName(component), role, toUpperAscii(getStringOr(component, "confidence"))});
+        entry.cells[0].userData = value;
+        entry.cells[1].userData = "component";
+        rows[it->second].children.push_back(std::move(entry));
+    }
+    const auto& networks = array(investigation, "networks");
+    if (!networks.empty()) {
+        rows.push_back(group("Network attribution", false));
+        for (const auto& value : networks) {
+            const auto& network = object(value);
+            auto entry = row({getStringOr(network, "address"), getStringOr(network, "provider"), "Network owner", "HIGH"});
+            entry.cells[0].userData = value;
+            entry.cells[1].userData = "network";
+            rows.back().children.push_back(std::move(entry));
+        }
+    }
+    const auto& warnings = array(investigation, "warnings");
+    if (!warnings.empty()) {
+        rows.push_back(group("Notes", false, false));
+        for (const auto& value : warnings)
+            rows.back().children.push_back(row({"Note", std::string(asString(value).value_or("")), "", ""}));
+    }
+    return rows;
+}
 
-    m_overview->setObjectName(QStringLiteral("overviewTree"));
-    m_stack->setObjectName(QStringLiteral("stackTree"));
-    m_stackPage->setObjectName(QStringLiteral("stackPage"));
-    m_evidence->setObjectName(QStringLiteral("stackEvidenceTable"));
-    m_stackDetailTitle->setObjectName(QStringLiteral("stackDetailTitle"));
-    m_stackDetailSummary->setObjectName(QStringLiteral("stackDetailSummary"));
-    m_research->setObjectName(QStringLiteral("researchTree"));
-    m_researchPage->setObjectName(QStringLiteral("researchPage"));
-    m_openResearch->setObjectName(QStringLiteral("openResearchButton"));
-    m_copyResearch->setObjectName(QStringLiteral("copyResearchButton"));
-    m_related->setObjectName(QStringLiteral("relatedTable"));
-    m_dns->setObjectName(QStringLiteral("dnsTable"));
-    m_compare->setObjectName(QStringLiteral("compareTable"));
-    m_delegation->setObjectName(QStringLiteral("delegationTable"));
-    m_services->setObjectName(QStringLiteral("servicesTable"));
-    m_findings->setObjectName(QStringLiteral("findingsTable"));
-    m_errors->setObjectName(QStringLiteral("errorsTable"));
-    m_contacts->setObjectName(QStringLiteral("contactsTable"));
+struct StackDetails {
+    std::string title = "Details";
+    std::string summary = "Select a technology, network, link, or note to see its details.";
+    Rows evidence{};
+};
 
-    m_overview->setColumnCount(2);
-    m_overview->setHeaderLabels({tr("Field"), tr("Value")});
-    m_overview->setRootIsDecorated(true);
-    m_overview->setAlternatingRowColors(true);
-    m_overview->setSelectionBehavior(QAbstractItemView::SelectItems);
-    m_overview->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    AdaptiveItemView::configure(m_overview, QStringLiteral("result/layout-v1/overview"), {2, 5});
+StackDetails componentDetails(const Object& component)
+{
+    StackDetails result;
+    result.title = componentName(component);
+    result.summary = getStringOr(component, "summary");
+    if (result.summary.empty())
+        result.summary = getStringOr(component, "role");
+    Strings context;
+    if (auto parent = getStringOr(component, "parent"); !parent.empty())
+        context.push_back("Parent: " + parent);
+    if (!array(component, "traits").empty())
+        context.push_back("Traits: " + joined(field(component, "traits")));
+    if (!array(component, "basis").empty())
+        context.push_back("Basis: " + joined(field(component, "basis")));
+    if (!context.empty())
+        result.summary += "\n" + joinStrings(context, " · ");
+    const auto& evidence = array(component, "evidence");
+    const auto total = integer(component, "evidence_total");
+    if (std::cmp_greater(total, evidence.size()))
+        result.summary += "\nShowing " + std::to_string(evidence.size()) + " of "
+            + std::to_string(total) + " evidence signals.";
+    for (const auto& entry : evidence) {
+        const auto& signal = object(entry);
+        const auto text = getStringOr(signal, "value");
+        if (!trimAscii(text).empty())
+            result.evidence.push_back(row({getStringOr(signal, "source"), getStringOr(signal, "subject"),
+                                           getStringOr(signal, "field"), text}));
+    }
+    return result;
+}
 
-    configureTable(m_dns, {tr("Type"), tr("Name"), tr("TTL"), tr("Value")});
-    AdaptiveItemView::configure(m_dns, QStringLiteral("result/layout-v1/dns"), {1, 3, 1, 6});
-
-    configureTable(m_compare, {tr("Query"), tr("Resolver"), tr("Result"), tr("Details")});
-    AdaptiveItemView::configure(m_compare, QStringLiteral("result/layout-v1/compare"), {3, 3, 2, 5});
-    configureTable(m_delegation, {tr("Hop"), tr("Zone"), tr("Server"), tr("Result"), tr("Nameservers"), tr("Addresses")});
-    AdaptiveItemView::configure(m_delegation, QStringLiteral("result/layout-v1/delegation"), {1, 2, 3, 2, 4, 4});
-    configureTable(m_services, {tr("Category"), tr("Endpoint"), tr("Result"), tr("Details")});
-    AdaptiveItemView::configure(m_services, QStringLiteral("result/layout-v1/services"), {2, 4, 2, 5});
-    configureTable(m_findings, {tr("Result"), tr("Check"), tr("Summary")});
-    AdaptiveItemView::configure(m_findings, QStringLiteral("result/layout-v1/findings"), {1, 3, 7});
-    m_stack->setColumnCount(4);
-    m_stack->setHeaderLabels({tr("Layer"), tr("Technology"), tr("Role"), tr("Confidence")});
-    m_stack->setRootIsDecorated(true);
-    m_stack->setAlternatingRowColors(true);
-    m_stack->setSelectionBehavior(QAbstractItemView::SelectItems);
-    m_stack->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    AdaptiveItemView::configure(m_stack, QStringLiteral("result/layout-v1/stack"), {2, 4, 4, 2});
-
-    configureTable(m_evidence, {tr("Source"), tr("Subject"), tr("Field"), tr("Value")});
-    m_evidence->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    AdaptiveItemView::configure(m_evidence, QStringLiteral("result/layout-v1/stack-evidence"), {2, 3, 3, 7});
-
-    m_research->setColumnCount(2);
-    m_research->setHeaderLabels({tr("Service"), tr("What it adds")});
-    m_research->setRootIsDecorated(true);
-    m_research->setAlternatingRowColors(true);
-    m_research->setSelectionBehavior(QAbstractItemView::SelectItems);
-    m_research->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    AdaptiveItemView::configure(m_research, QStringLiteral("result/layout-v1/research"), {3, 7});
-
-    configureTable(m_related, {tr("Hostname"), tr("Observed IP"), tr("First seen"), tr("Last seen"), tr("Now"), tr("Current DNS"), tr("Source"), tr("ASN"), tr("Record type")});
-    AdaptiveItemView::configure(m_related, QStringLiteral("result/layout-v1/related"), {4, 3, 3, 3, 2, 4, 3, 2, 2});
-    m_related->setContextMenuPolicy(Qt::CustomContextMenu);
-    configureTable(m_errors, {tr("Operation"), tr("Kind"), tr("Message")});
-    AdaptiveItemView::configure(m_errors, QStringLiteral("result/layout-v1/errors"), {2, 2, 7});
-    configureTable(m_contacts, {tr("Role"), tr("Name"), tr("Handle"), tr("Email"), tr("Phone"), tr("Organization"), tr("Address"), tr("Public IDs")});
-    AdaptiveItemView::configure(m_contacts, QStringLiteral("result/layout-v1/contacts"), {2, 3, 2, 4, 3, 4, 4, 3});
-
-    QFont detailTitleFont = m_stackDetailTitle->font();
-    detailTitleFont.setBold(true);
-    m_stackDetailTitle->setFont(detailTitleFont);
-    m_stackDetailTitle->setTextFormat(Qt::PlainText);
-    m_stackDetailTitle->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    m_stackDetailSummary->setWordWrap(true);
-    m_stackDetailSummary->setTextFormat(Qt::PlainText);
-    m_stackDetailSummary->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    auto *detailPage = new QWidget(m_stackSplitter);
-    auto *detailLayout = new QVBoxLayout(detailPage);
-    detailLayout->setContentsMargins(8, 8, 8, 8);
-    detailLayout->addWidget(m_stackDetailTitle);
-    detailLayout->addWidget(m_stackDetailSummary);
-    detailLayout->addWidget(m_evidence, 1);
-    m_stackSplitter->addWidget(m_stack);
-    m_stackSplitter->addWidget(detailPage);
-    m_stackSplitter->setStretchFactor(0, 3);
-    m_stackSplitter->setStretchFactor(1, 2);
-    m_stackSplitter->setSizes({420, 240});
-    auto *stackPageLayout = new QVBoxLayout(m_stackPage);
-    stackPageLayout->setContentsMargins(0, 0, 0, 0);
-    stackPageLayout->addWidget(m_stackSplitter);
-    QSettings settings;
-    m_stackSplitter->restoreState(settings.value(QStringLiteral("result/layout-v1/stack-splitter")).toByteArray());
-    connect(m_stackSplitter, &QSplitter::splitterMoved, this, [this] {
-        QSettings settings;
-        settings.setValue(QStringLiteral("result/layout-v1/stack-splitter"), m_stackSplitter->saveState());
-    });
-    clearStackDetails();
-
-    auto *researchLayout = new QVBoxLayout(m_researchPage);
-    researchLayout->setContentsMargins(8, 8, 8, 8);
-    auto *researchNote = new QLabel(tr("Whodis creates these links locally. A service receives the domain or IP only when you explicitly open its link. Some services may require an account."), m_researchPage);
-    researchNote->setWordWrap(true);
-    researchLayout->addWidget(researchNote);
-    researchLayout->addWidget(m_research, 1);
-    auto *researchActions = new QHBoxLayout;
-    researchActions->addWidget(m_openResearch);
-    researchActions->addWidget(m_copyResearch);
-    researchActions->addStretch();
-    researchLayout->addLayout(researchActions);
-    updateResearchActions();
-
-    m_rawPage = new QWidget(this);
-    auto *rawLayout = new QVBoxLayout(m_rawPage);
-    rawLayout->setContentsMargins(0, 0, 0, 0);
-    rawLayout->addWidget(m_rawSource);
-    rawLayout->addWidget(m_rawText);
-    m_rawText->setObjectName("rawText");
-    m_rawText->setReadOnly(true);
-    m_rawText->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-    m_rawText->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    connect(m_rawSource, &QComboBox::currentIndexChanged, this, [this](int index) {
-        m_rawText->setPlainText(m_rawSource->itemData(index, Qt::UserRole).toString());
-    });
-
-    m_tabs->addTab(m_overview, tr("Overview"));
-    m_tabs->addTab(m_stackPage, tr("Stack"));
-    m_tabs->addTab(m_researchPage, tr("Research"));
-    m_tabs->addTab(m_related, tr("Related"));
-    m_tabs->addTab(m_dns, tr("DNS"));
-    m_tabs->addTab(m_compare, tr("Compare"));
-    m_tabs->addTab(m_delegation, tr("Delegation"));
-    m_tabs->addTab(m_services, tr("Services"));
-    m_tabs->addTab(m_findings, tr("Findings"));
-    m_tabs->addTab(m_errors, tr("Errors"));
-    m_tabs->addTab(m_contacts, tr("Contacts"));
-    m_tabs->addTab(m_rawPage, tr("Raw"));
-
-    connect(m_stack, &QTreeWidget::currentItemChanged, this,
-            [this](QTreeWidgetItem *current) { showStackDetails(current); });
-    connect(m_research, &QTreeWidget::currentItemChanged, this, [this] { updateResearchActions(); });
-    connect(m_research, &QTreeWidget::itemDoubleClicked, this, [this] { openSelectedResearchLink(); });
-    connect(m_openResearch, &QPushButton::clicked, this, &ResultWidget::openSelectedResearchLink);
-    connect(m_copyResearch, &QPushButton::clicked, this, [this] {
-        const QUrl url = researchUrl(m_research->currentIndex());
-        if (!url.isEmpty())
-            QGuiApplication::clipboard()->setText(url.toString());
-    });
-
-    const QList<QAbstractItemView *> structuredViews{
-        m_overview, m_dns, m_compare, m_delegation, m_services, m_findings,
-        m_stack, m_evidence, m_research, m_related, m_errors, m_contacts,
+StackDetails networkDetails(const Object& network)
+{
+    StackDetails result;
+    const auto address = getStringOr(network, "address");
+    const auto provider = getStringOr(network, "provider");
+    const auto owner = getStringOr(network, "operator", getStringOr(network, "network_name"));
+    result.title = provider.empty() ? address : address + " — " + provider;
+    result.summary = owner.empty() ? "Public network attribution" : "Registered operator: " + owner;
+    const auto append = [&](const std::string& label, const std::string& text) {
+        if (!trimAscii(text).empty())
+            result.evidence.push_back(row({getStringOr(network, "source"), address, label, text}));
     };
-    for (QAbstractItemView *view : structuredViews) {
-        view->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(view, &QAbstractItemView::customContextMenuRequested, this,
-                [this, view](const QPoint &position) { showItemContextMenu(view, position); });
-        connect(view->selectionModel(), &QItemSelectionModel::selectionChanged, this,
-                [this, view] {
-                    if (!view->selectionModel()->selectedIndexes().isEmpty())
-                        m_lastSelectionView = view;
-                    emit selectionAvailabilityChanged();
-                });
-        connect(view->selectionModel(), &QItemSelectionModel::currentChanged, this,
-                [this, view](const QModelIndex &current) {
-                    if (current.isValid())
-                        m_lastSelectionView = view;
-                    emit selectionAvailabilityChanged();
-                });
-    }
-    for (QLabel *label : {m_stackDetailTitle, m_stackDetailSummary}) {
-        label->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(label, &QLabel::customContextMenuRequested, this,
-                [this, label](const QPoint &position) { showLabelContextMenu(label, position); });
-    }
-    connect(m_rawText, &QPlainTextEdit::copyAvailable, this,
-            [this] { emit selectionAvailabilityChanged(); });
-    connect(m_tabs, &QTabWidget::currentChanged, this,
-            [this] { emit selectionAvailabilityChanged(); });
+    append("Provider", provider);
+    append("Operator", owner);
+    append("PTR", joined(field(network, "ptr")));
+    append("CIDR", joined(field(network, "cidr")));
+    append("Country", getStringOr(network, "country"));
+    for (auto key : {"fcrdns", "cloud_provider", "cloud_service", "cloud_region", "cloud_prefix",
+                     "cloud_source", "origin_asn", "origin_source", "rpki_status"})
+        append(fieldLabel(key), details(field(network, key)));
+    return result;
+}
 
-    m_reportPage = new QWidget(this);
-    auto *page = new QVBoxLayout(m_reportPage);
-    page->setContentsMargins(0, 0, 0, 0);
-    page->addWidget(m_tabs, 1);
-    m_findingEvidence = new QPlainTextEdit(m_reportPage);
-    m_findingEvidence->setObjectName("findingEvidence");
-    m_findingEvidence->setReadOnly(true);
-    m_findingEvidence->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    connect(m_findingEvidence, &QPlainTextEdit::copyAvailable, this, &ResultWidget::selectionAvailabilityChanged);
-    m_findingEvidence->setMaximumHeight(130);
-    m_findingEvidence->hide();
-    page->addWidget(m_findingEvidence);
-    connect(m_findings, &QTableWidget::cellClicked, this, &ResultWidget::activateFinding);
-    connect(m_findings, &QTableWidget::cellActivated, this, &ResultWidget::activateFinding);
-    connect(m_tabs, &QTabWidget::currentChanged, m_findingEvidence, &QWidget::hide);
-    auto *stack = new QStackedLayout(this);
-    stack->addWidget(m_emptyLabel);
-    stack->addWidget(m_reportPage);
-    stack->setCurrentWidget(m_emptyLabel);
+StackDetails selectedDetails(const DataGridView& grid)
+{
+    if (grid.currentRow() >= grid.rowCount())
+        return {};
+    const auto& cells = grid.row(grid.currentRow()).cells;
+    const auto kind = asString(cells[1].userData);
+    if (kind == "component")
+        return componentDetails(object(cells[0].userData));
+    if (kind == "network")
+        return networkDetails(object(cells[0].userData));
+    return {"Note", cells[1].text};
+}
+
+std::string linkAt(const DataGridView& grid, std::size_t index)
+{
+    if (index >= grid.rowCount())
+        return {};
+    return std::string(asString(grid.row(index).cells[0].userData).value_or(""));
+}
+
+std::string detailText(const WrappedTextView& text)
+{
+    return text.hasSelection() ? text.selectedText() : text.text();
+}
+
+// The grid emits activation for Return and double clicks. Observe selection only
+// during a left press so navigation and right clicks leave Findings in place.
+class FindingsPage final : public FlexBox {
+public:
+    FindingsPage() : FlexBox(Direction::Column) {}
+
+    Widget* hitTest(float x, float y) override
+    {
+        auto* hit = FlexBox::hitTest(x, y);
+        if (hit == &grid() && y >= bounds.y + DataGridView::headerHeight)
+            return this;
+        return hit;
+    }
+
+    bool onPointer(const PointerButtonEvent& e, UiContext& ctx) override
+    {
+        if (e.pressed)
+            ctx.focus(&grid());
+        bool selected = false;
+        auto connection = grid().selectionChanged.connect([&] { selected = true; });
+        const bool handled = grid().onPointer(e, ctx);
+        if (selected && e.pressed && e.button == MouseButton::Left && e.clickCount == 1)
+            grid().cellActivated.emit(grid().currentRow(), grid().currentCol());
+        return handled;
+    }
+
+    bool onMove(const PointerMoveEvent& e, UiContext& ctx) override
+    {
+        return grid().onMove(e, ctx);
+    }
+
+    bool canConsumeScroll(float dx, float dy) const override { return grid().canConsumeScroll(dx, dy); }
+    bool onScroll(const ScrollEvent& e, UiContext& ctx) override { return grid().onScroll(e, ctx); }
+    void onCancel() override { grid().onCancel(); }
+
+private:
+    DataGridView& grid() const { return static_cast<DataGridView&>(*children().front()); }
+};
+
+WrappedTextView& addText(Widget& parent, const char* id, const char* name)
+{
+    auto& text = parent.emplace<WrappedTextView>();
+    text.semanticId = id;
+    text.accessibleName = name;
+    return text;
+}
+
+FlexBox& addPages(StackBox& pages)
+{
+    auto& empty = pages.emplace<FlexBox>(Direction::Column);
+    empty.align = Align::Center;
+    empty.justify = Justify::Center;
+    auto& label = empty.emplace<Label>("Enter a domain, IP address, ASN, or URL to begin.");
+    label.wordWrap = true;
+    label.semanticId = "emptyResult";
+    return pages.emplace<FlexBox>(Direction::Column);
+}
+} // namespace
+
+ResultWidget::ResultWidget()
+    : pages_(emplace<StackBox>())
+    , reportPage_(addPages(pages_))
+    , tabs_(reportPage_.emplace<ClosableTabBar>())
+    , views_(reportPage_.emplace<StackBox>())
+    , findingEvidence_(addText(reportPage_, "findingEvidence", "Finding evidence"))
+{
+    tabs_.semanticId = "resultTabs";
+    tabs_.accessibleName = "Result sections";
+    views_.flexGrow = 1;
+    findingEvidence_.maxSize.height = 130;
+    findingEvidence_.visible = false;
+    buildPages();
+    keep(tabs_.changed.connect([this](std::size_t index) {
+        if (index >= visibleTabs_.size())
+            return;
+        views_.active = visibleTabs_[index];
+        findingEvidence_.visible = false;
+        selectionAvailabilityChanged.emit();
+    }));
+    for (auto* text : {detailTitle_, detailSummary_, rawText_, &findingEvidence_})
+        keep(text->selectionChanged.connect([this] { selectionAvailabilityChanged.emit(); }));
+}
+
+SizeF ResultWidget::measure(float w, float h)
+{
+    return sized(pages_.measure(w, h));
+}
+
+void ResultWidget::arrange(RectF box)
+{
+    setBounds(box);
+    pages_.arrange(box);
+}
+
+DataGridView& ResultWidget::makeGrid(Widget& parent, std::string id, std::string key,
+                                    std::vector<DataGridView::ColumnConfig> columns)
+{
+    const bool tree = id.ends_with("Tree");
+    std::vector<int> weights;
+    for (auto& column : columns) {
+        column.sortable = !tree;
+        column.numeric = column.title == "TTL";
+        weights.push_back(column.weight);
+    }
+    auto& grid = parent.emplace<DataGridView>(std::move(columns));
+    grid.semanticId = id;
+    grid.accessibleName = fieldLabel(key);
+    grid.flexGrow = 1;
+    grid.configurePersistence("result/layout-v1/" + key, std::move(weights));
+    keep(grid.selectionChanged.connect([this, &grid] {
+        if (grid.hasSelection())
+            lastSelection_ = &grid;
+        if (&grid == grids_[Stack])
+            updateStackDetails();
+        if (&grid == grids_[Research])
+            openResearch_->states.enabled = copyResearch_->states.enabled = !researchUrl().empty();
+        selectionAvailabilityChanged.emit();
+    }));
+    keep(grid.contextMenuRequested.connect([this, &grid](std::size_t r, std::size_t c, float x, float y) {
+        showMenu(contextMenuItems(grid, r, c), {x, y, 1, 1});
+    }));
+    return grid;
+}
+
+void ResultWidget::buildPages()
+{
+    grids_[Overview] = &makeGrid(views_, "overviewTree", "overview", {{"Field", 2}, {"Value", 5}});
+    buildStack();
+    buildResearch();
+    grids_[Related] = &makeGrid(views_, "relatedTable", "related", {
+        {"Hostname", 4}, {"Observed IP", 3}, {"First seen", 3}, {"Last seen", 3}, {"Now", 2},
+        {"Current DNS", 4}, {"Source", 3}, {"ASN", 2}, {"Record type", 2}});
+    grids_[DNS] = &makeGrid(views_, "dnsTable", "dns", {
+        {"Type", 1}, {"Name", 3}, {"TTL", 1}, {"Value", 6}});
+    grids_[Compare] = &makeGrid(views_, "compareTable", "compare", {
+        {"Query", 3}, {"Resolver", 3}, {"Result", 2}, {"Details", 5}});
+    grids_[Delegation] = &makeGrid(views_, "delegationTable", "delegation", {
+        {"Hop", 1}, {"Zone", 2}, {"Server", 3}, {"Result", 2}, {"Nameservers", 4}, {"Addresses", 4}});
+    grids_[Services] = &makeGrid(views_, "servicesTable", "services", {
+        {"Category", 2}, {"Endpoint", 4}, {"Result", 2}, {"Details", 5}});
+    grids_[Findings] = &makeGrid(views_.emplace<FindingsPage>(), "findingsTable", "findings", {
+        {"Result", 1}, {"Check", 3}, {"Summary", 7}});
+    keep(grids_[Findings]->cellActivated.connect([this](std::size_t r, std::size_t) { activateFinding(r); }));
+    grids_[Errors] = &makeGrid(views_, "errorsTable", "errors", {
+        {"Operation", 2}, {"Kind", 2}, {"Message", 7}});
+    grids_[Contacts] = &makeGrid(views_, "contactsTable", "contacts", {
+        {"Role", 2}, {"Name", 3}, {"Handle", 2}, {"Email", 4}, {"Phone", 3},
+        {"Organization", 4}, {"Address", 4}, {"Public IDs", 3}});
+    buildRaw();
+}
+
+void ResultWidget::buildStack()
+{
+    const auto ratio = SettingsStore().getDouble(splitterKey).value_or(0.625);
+    auto& splitter = views_.emplace<Splitter>(Direction::Column, static_cast<float>(ratio));
+    splitter.semanticId = "stackSplitter";
+    splitter.accessibleName = "Stack details";
+    keep(splitter.ratioChanged.connect([](float updated) {
+        SettingsStore settings;
+        settings.setDouble(splitterKey, updated);
+        settings.flush();
+    }));
+    grids_[Stack] = &makeGrid(splitter, "stackTree", "stack", {
+        {"Layer", 2}, {"Technology", 4}, {"Role", 4}, {"Confidence", 2}});
+    auto& pane = splitter.emplace<FlexBox>(Direction::Column, 4, 8);
+    detailTitle_ = &addText(pane, "stackDetailTitle", "Technology or network");
+    detailTitle_->preferred.height = 34;
+    detailSummary_ = &addText(pane, "stackDetailSummary", "Summary");
+    detailSummary_->preferred.height = 76;
+    evidence_ = &makeGrid(pane, "stackEvidenceTable", "stack-evidence", {
+        {"Source", 2}, {"Subject", 3}, {"Field", 3}, {"Value", 7}});
+    evidence_->preferred.height = 76;
+    updateStackDetails();
+}
+
+void ResultWidget::buildResearch()
+{
+    auto& page = views_.emplace<FlexBox>(Direction::Column, 8, 8);
+    page.semanticId = "researchPage";
+    auto& note = page.emplace<Label>("Whodis creates these links locally. A service receives the domain or IP "
+        "only when you explicitly open its link. Some services may require an account.");
+    note.wordWrap = true;
+    note.semanticId = "researchPrivacy";
+    grids_[Research] = &makeGrid(page, "researchTree", "research", {{"Service", 3}, {"What it adds", 7}});
+    auto& actions = page.emplace<FlexBox>(Direction::Row, 8);
+    openResearch_ = &actions.emplace<Button>("Open selected");
+    copyResearch_ = &actions.emplace<Button>("Copy link");
+    openResearch_->semanticId = "openResearchButton";
+    copyResearch_->semanticId = "copyResearchButton";
+    openResearch_->states.enabled = copyResearch_->states.enabled = false;
+    keep(openResearch_->clicked.connect([this] { openLink(researchUrl()); }));
+    keep(copyResearch_->clicked.connect([this] {
+        const auto link = researchUrl();
+        if (!link.empty() && contextPtr())
+            contextPtr()->copy(link);
+    }));
+    keep(grids_[Research]->cellActivated.connect([this](std::size_t r, std::size_t) {
+        openLink(linkAt(*grids_[Research], r));
+    }));
+}
+
+void ResultWidget::buildRaw()
+{
+    auto& page = views_.emplace<FlexBox>(Direction::Column, 4);
+    page.semanticId = "rawPage";
+    rawSource_ = &page.emplace<DynamicComboBox>();
+    rawSource_->semanticId = "rawSource";
+    rawSource_->accessibleName = "Raw source";
+    rawText_ = &addText(page, "rawText", "Raw response");
+    rawText_->monospace = true;
+    rawText_->flexGrow = 1;
+    keep(rawSource_->changed.connect([this](std::size_t) { rawText_->setText(currentRawSource()); }));
 }
 
 void ResultWidget::clearResult()
 {
-    m_item = {};
-    m_findingEvidence->hide();
-    m_findingEvidence->clear();
-    m_overview->clear();
-    m_dns->setRowCount(0);
-    m_compare->setRowCount(0);
-    m_delegation->setRowCount(0);
-    m_services->setRowCount(0);
-    m_findings->setRowCount(0);
-    m_stack->clear();
-    clearStackDetails();
-    m_research->clear();
-    updateResearchActions();
-    m_related->setRowCount(0);
-    m_errors->setRowCount(0);
-    m_contacts->setRowCount(0);
-    m_rawSource->clear();
-    m_rawText->clear();
-    if (auto *stack = qobject_cast<QStackedLayout *>(layout()))
-        stack->setCurrentWidget(m_emptyLabel);
+    item_.clear();
+    pages_.active = 0;
+    visibleTabs_.clear();
+    while (tabs_.tabCount())
+        tabs_.removeTab(tabs_.tabCount() - 1);
+    findingEvidence_.visible = false;
+    findingEvidence_.setText({});
+    for (auto* grid : grids_)
+        grid->setRows({});
+    updateStackDetails();
+    lastSelection_ = nullptr;
+    populateRaw({});
+    selectionAvailabilityChanged.emit();
 }
 
-void ResultWidget::setItem(const QJsonObject &item)
-{
-    m_item = item;
-    const QJsonObject result = item.value(QStringLiteral("result")).toObject();
-    populateOverview(result);
-    populateDNS(result);
-    populateContacts(result);
-    populateRaw(item.value(QStringLiteral("raw_sources")).toArray());
-    m_tabs->setTabVisible(m_tabs->indexOf(m_overview), true);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_stackPage), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_researchPage), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_related), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_dns), m_dns->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_compare), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_delegation), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_services), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_findings), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_errors), false);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_contacts), m_contacts->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_rawPage), m_rawSource->count() > 0);
-    m_tabs->setCurrentWidget(m_overview);
-    refreshViews();
-    if (auto *stack = qobject_cast<QStackedLayout *>(layout()))
-        stack->setCurrentWidget(m_reportPage);
-}
-
-void ResultWidget::setReportItem(const QJsonObject &item)
+void ResultWidget::setItem(const Object& item)
 {
     clearResult();
-    m_item = item;
-    const QJsonObject report = item.value(QStringLiteral("report")).toObject();
-    const QJsonObject registration = report.value(QStringLiteral("registration")).toObject();
-    const QJsonObject investigation = report.value(QStringLiteral("investigation")).toObject();
-    if (!registration.isEmpty()) {
-        QJsonObject presentation = registration;
-        presentation.insert(QStringLiteral("query"), report.value(QStringLiteral("subject")));
-        presentation.insert(QStringLiteral("retrieved_at"), report.value(QStringLiteral("observed_at")));
-        populateOverview(presentation);
-        populateContacts(registration);
-    } else {
-        m_overview->clear();
-        auto *operation = addGroup(m_overview, tr("Operation"));
-        addValue(operation, tr("Target"), report.value(QStringLiteral("subject")).toObject().value(QStringLiteral("canonical")).toString());
-        addValue(operation, tr("Action"), report.value(QStringLiteral("operation")).toString());
-        addValue(operation, tr("Retrieved"), report.value(QStringLiteral("observed_at")).toString());
-    }
-    populateInvestigationOverview(report);
-    populateReportDNS(report);
-    populateCompare(report);
-    populateDelegation(report);
-    populateServices(report);
-    populateFindings(report);
-    populateInvestigation(report);
-    populateResearch(report);
-    populateErrors(report);
-    populateRaw(item.value(QStringLiteral("raw_sources")).toArray());
+    item_ = item;
+    const auto& result = child(item_, "result");
+    grids_[Overview]->setTreeRows(registrationRows(result, child(result, "query"), getStringOr(result, "retrieved_at")));
+    grids_[DNS]->setRows(dnsRows({{"inventory", child(result, "dns")}}));
+    grids_[Contacts]->setRows(contactRows(result));
+    populateRaw(array(item_, "raw_sources"));
+    showReport(Overview);
+}
 
-    m_tabs->setTabVisible(m_tabs->indexOf(m_overview), true);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_stackPage), m_stack->topLevelItemCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_researchPage), m_research->topLevelItemCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_related), m_related->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_dns), m_dns->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_compare), m_compare->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_delegation), m_delegation->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_services), m_services->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_findings), m_findings->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_errors), m_errors->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_contacts), m_contacts->rowCount() > 0);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_rawPage), m_rawSource->count() > 0);
-    if (!investigation.isEmpty())
-        m_tabs->setCurrentWidget(m_overview);
-    else if (m_errors->rowCount() > 0)
-        m_tabs->setCurrentWidget(m_errors);
-    else if (m_findings->rowCount() > 0)
-        m_tabs->setCurrentWidget(m_findings);
-    else if (m_dns->rowCount() > 0 && registration.isEmpty())
-        m_tabs->setCurrentWidget(m_dns);
-    else
-        m_tabs->setCurrentWidget(m_overview);
-    refreshViews();
-    if (auto *stack = qobject_cast<QStackedLayout *>(layout()))
-        stack->setCurrentWidget(m_reportPage);
+void ResultWidget::setReportItem(const Object& item)
+{
+    clearResult();
+    item_ = item;
+    const auto& report = child(item_, "report");
+    const auto& registration = child(report, "registration");
+    const auto& investigation = child(report, "investigation");
+    const auto& dns = ReportView::reportDNS(report);
+    grids_[Overview]->setTreeRows(overviewRows(report));
+    populateStack(investigation);
+    populateResearch(investigation);
+    grids_[Related]->setRows(relatedRows(investigation));
+    grids_[DNS]->setRows(dnsRows(dns));
+    grids_[Compare]->setRows(comparisonRows(dns));
+    grids_[Delegation]->setRows(delegationRows(report));
+    grids_[Services]->setRows(serviceRows(report));
+    grids_[Findings]->setRows(findingRows(report));
+    grids_[Errors]->setRows(errorRows(report));
+    grids_[Contacts]->setRows(contactRows(registration));
+    populateRaw(array(item_, "raw_sources"));
+
+    Tab initial = Overview;
+    if (investigation.empty()) {
+        if (grids_[Errors]->rowCount())
+            initial = Errors;
+        else if (grids_[Findings]->rowCount())
+            initial = Findings;
+        else if (dnsRowCount() && registration.empty())
+            initial = DNS;
+    }
+    showReport(initial);
+}
+
+void ResultWidget::showReport(Tab initial)
+{
+    const auto& investigation = child(child(item_, "report"), "investigation");
+    for (std::size_t i = 0; i < TabCount; ++i) {
+        const bool populated = i == Raw ? rawSource_->count() != 0 : grids_[i]->rowCount() != 0;
+        if (i == Overview || populated) {
+            visibleTabs_.push_back(static_cast<Tab>(i));
+            tabs_.addTab(tabNames[i], i == Related ? relatedTooltip(investigation) : "", false);
+        }
+    }
+    pages_.active = 1;
+    selectTab(initial);
+}
+
+bool ResultWidget::selectTab(Tab tab)
+{
+    const auto it = std::ranges::find(visibleTabs_, tab);
+    if (it == visibleTabs_.end())
+        return false;
+    tabs_.select(it - visibleTabs_.begin());
+    return true;
 }
 
 void ResultWidget::showDNSTab()
 {
-    m_tabs->setCurrentWidget(m_dns);
+    selectTab(DNS);
 }
 
-QString ResultWidget::fullResultText() const
+std::string ResultWidget::activeTabName() const
 {
-    const QJsonObject value = m_item.contains(QStringLiteral("report"))
-        ? m_item.value(QStringLiteral("report")).toObject()
-        : m_item.value(QStringLiteral("result")).toObject();
-    return QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Indented));
+    return tabs_.currentIndex() < visibleTabs_.size() ? tabNames[visibleTabs_[tabs_.currentIndex()]] : "";
 }
 
-QAbstractItemView *ResultWidget::currentSelectionView() const
+Strings ResultWidget::visibleTabNames() const
 {
-    QWidget *current = m_tabs->currentWidget();
-    QWidget *focus = QApplication::focusWidget();
-    if (current == m_stackPage) {
-        if (focus && (focus == m_evidence || m_evidence->isAncestorOf(focus)))
-            return m_evidence;
-        if (focus && (focus == m_stack || m_stack->isAncestorOf(focus)))
-            return m_stack;
-        if (m_lastSelectionView == m_evidence && m_evidence->selectionModel()
-            && !m_evidence->selectionModel()->selectedIndexes().isEmpty())
-            return m_evidence;
-        return m_stack;
+    Strings names;
+    for (const auto tab : visibleTabs_)
+        names.emplace_back(tabNames[tab]);
+    return names;
+}
+
+void ResultWidget::populateStack(const Object& investigation)
+{
+    auto& grid = *grids_[Stack];
+    grid.setTreeRows(stackRows(investigation));
+    for (std::size_t i = 0; i < grid.rowCount(); ++i) {
+        if (grid.row(i).selectable) {
+            grid.selectCell(i, 1);
+            return;
+        }
     }
-    if (current == m_researchPage)
-        return m_research;
-    const QList<QAbstractItemView *> directViews{
-        m_overview, m_dns, m_compare, m_delegation, m_services, m_findings,
-        m_related, m_errors, m_contacts,
+}
+
+void ResultWidget::updateStackDetails()
+{
+    auto data = selectedDetails(*grids_[Stack]);
+    detailTitle_->setText(std::move(data.title));
+    detailSummary_->setText(std::move(data.summary));
+    evidence_->visible = !data.evidence.empty();
+    evidence_->setRows(std::move(data.evidence));
+}
+
+void ResultWidget::setInvestigationLinkProviders(const Array& providers)
+{
+    purposes_.clear();
+    for (const auto& value : providers) {
+        const auto& provider = object(value);
+        const auto label = getStringOr(provider, "label");
+        if (!label.empty())
+            purposes_[label] = getStringOr(provider, "purpose");
+    }
+}
+
+void ResultWidget::populateResearch(const Object& investigation)
+{
+    Rows rows;
+    const auto& security = child(investigation, "security_txt");
+    if (!security.empty()) {
+        rows.push_back(group("security.txt"));
+        for (const auto& [key, value] : security)
+            addValue(rows.back(), fieldLabel(key), details(value));
+    }
+
+    std::map<std::pair<std::string, std::string>, std::size_t> groups;
+    const auto appendLinks = [&](const Array& links) {
+        for (const auto& value : links) {
+            const auto& link = object(value);
+            const auto url = ExternalLinks::canonicalHttpsUrl(getStringOr(link, "url"));
+            if (!url)
+                continue;
+            const auto type = getStringOr(link, "type");
+            const auto target = getStringOr(link, "value");
+            const auto [it, inserted] = groups.emplace(std::pair{type, target}, rows.size());
+            if (inserted) {
+                std::string prefix = "Domain";
+                if (type == "ip")
+                    prefix = target.find(':') == std::string::npos ? "IPv4" : "IPv6";
+                rows.push_back(group(prefix + " — " + target, false));
+            }
+            const auto label = getStringOr(link, "label", "Research service");
+            const auto purpose = purposes_.find(label);
+            const auto description = purpose == purposes_.end() || purpose->second.empty()
+                ? "Manual investigation pivot" : purpose->second;
+            auto entry = row({label, description});
+            entry.cells[0].userData = *url;
+            entry.cells[0].tooltip = *url;
+            entry.cells[1].tooltip = description + "\n" + *url;
+            rows[it->second].children.push_back(std::move(entry));
+        }
     };
-    for (QAbstractItemView *view : directViews) {
-        if (current == view)
-            return view;
+    appendLinks(array(investigation, "links"));
+    for (const auto& network : array(investigation, "networks"))
+        appendLinks(array(object(network), "links"));
+    grids_[Research]->setTreeRows(std::move(rows));
+}
+
+std::string ResultWidget::researchUrl() const
+{
+    const auto& grid = *grids_[Research];
+    if (!grid.selectedCells().contains({grid.currentRow(), grid.currentCol()}))
+        return {};
+    return linkAt(grid, grid.currentRow());
+}
+
+void ResultWidget::openLink(const std::string& url)
+{
+    if (!url.empty())
+        ExternalLinks::open(url, {OverlayStack::ancestor(*this), contextPtr()});
+}
+
+void ResultWidget::activateFinding(std::size_t index)
+{
+    if (index >= grids_[Findings]->rowCount())
+        return;
+    const auto& finding = object(grids_[Findings]->row(index).cells[0].userData);
+    const auto section = toLowerAscii(getStringOr(finding, "id") + " " + joined(field(finding, "evidence_refs"))
+                                      + " " + getStringOr(finding, "title"));
+    static const std::pair<std::regex, Tab> routes[] = {
+        {std::regex("delegation|glue|lame"), Delegation},
+        {std::regex("compare|consensus"), Compare},
+        {std::regex("security[_.]txt|research"), Research},
+        {std::regex("related|ct[.]history|certificate.transparency"), Related},
+        {std::regex("rpki|cloud|stack|investigation|fcrdns"), Stack},
+        {std::regex("contact|abuse"), Contacts},
+        {std::regex("mail|tls|http|web|spf|dmarc|reachability|service|smtp|remote"), Services},
+        {std::regex("dnssec[.]|dnssec_hygiene"), Overview},
+        {std::regex("dns|caa|nameserver"), DNS},
+        {std::regex("network"), Stack}
+    };
+    auto destination = Overview;
+    for (const auto& [pattern, tab] : routes) {
+        if (std::ranges::find(visibleTabs_, tab) != visibleTabs_.end() && std::regex_search(section, pattern)) {
+            destination = tab;
+            break;
+        }
     }
+    auto text = ReportView::findingEvidence(finding);
+    selectTab(destination);
+    findingEvidence_.setText(std::move(text));
+    findingEvidence_.visible = true;
+}
+
+void ResultWidget::populateRaw(const Array& sources)
+{
+    Strings labels, content;
+    for (const auto& value : sources) {
+        const auto& source = object(value);
+        labels.push_back(toUpperAscii(getStringOr(source, "protocol")) + " — " + getStringOr(source, "endpoint"));
+        content.push_back(getStringOr(source, "content"));
+    }
+    rawSource_->setOptions(std::move(labels), std::move(content));
+    rawText_->setText(currentRawSource());
+}
+
+void ResultWidget::setRawSources(const Array& sources)
+{
+    item_["raw_sources"] = sources;
+    item_["raw_omitted"] = false;
+    populateRaw(sources);
+    if (visibleTabs_.empty())
+        return;
+    if (sources.empty() && visibleTabs_.back() == Raw) {
+        visibleTabs_.pop_back();
+        tabs_.removeTab(tabs_.tabCount() - 1);
+    } else if (!sources.empty() && visibleTabs_.back() != Raw) {
+        visibleTabs_.push_back(Raw);
+        tabs_.addTab(tabNames[Raw], {}, false);
+    }
+}
+
+std::string ResultWidget::fullResultText() const
+{
+    return toPrettyJson(child(item_, item_.contains("report") ? "report" : "result"), 4) + "\n";
+}
+
+std::string ResultWidget::currentTarget() const { return getStringOr(item_, "input"); }
+std::string ResultWidget::currentRawSource() const { return rawSource_->currentData(); }
+bool ResultWidget::hasRawSource() const { return rawSource_->count() && !currentRawSource().empty(); }
+int ResultWidget::dnsRowCount() const { return static_cast<int>(grids_[DNS]->rowCount()); }
+int ResultWidget::relatedRowCount() const { return static_cast<int>(grids_[Related]->rowCount()); }
+
+WrappedTextView* ResultWidget::focusedText() const
+{
+    if (visibleTabs_.empty())
+        return nullptr;
+    if (views_.active == Stack) {
+        if (detailTitle_->states.focused)
+            return detailTitle_;
+        if (detailSummary_->states.focused)
+            return detailSummary_;
+    }
+    if (views_.active == Raw && rawText_->states.focused)
+        return rawText_;
+    if (findingEvidence_.visible && findingEvidence_.states.focused)
+        return &findingEvidence_;
     return nullptr;
 }
 
-QString ResultWidget::selectionText() const
+DataGridView* ResultWidget::selectionGrid() const
 {
-    QWidget *focus = QApplication::focusWidget();
-    for (QLabel *label : {m_stackDetailTitle, m_stackDetailSummary}) {
-        if (focus == label) {
-            const QString selected = label->selectedText();
-            return selected.isEmpty() ? label->text() : selected;
-        }
-    }
-    if (focus && (focus == m_rawText || m_rawText->isAncestorOf(focus))) {
-        const QTextCursor cursor = m_rawText->textCursor();
-        return cursor.hasSelection() ? cursor.selectedText().replace(QChar::ParagraphSeparator, QLatin1Char('\n')) : QString();
-    }
-    if (focus == m_findingEvidence)
-        return m_findingEvidence->textCursor().selectedText().replace(QChar::ParagraphSeparator, '\n');
-    return selectedItemViewText(currentSelectionView());
+    if (visibleTabs_.empty() || views_.active == Raw)
+        return nullptr;
+    auto* grid = grids_[views_.active];
+    if (views_.active == Stack && evidence_->visible && !grid->states.focused
+        && (evidence_->states.focused || (lastSelection_ == evidence_ && evidence_->hasSelection())))
+        return evidence_;
+    return grid;
 }
 
 bool ResultWidget::hasSelection() const
 {
-    QWidget *focus = QApplication::focusWidget();
-    for (QLabel *label : {m_stackDetailTitle, m_stackDetailSummary}) {
-        if (focus == label)
-            return !label->text().isEmpty();
-    }
-    if (focus == m_findingEvidence)
-        return m_findingEvidence->textCursor().hasSelection();
-    if (focus && (focus == m_rawText || m_rawText->isAncestorOf(focus)))
-        return m_rawText->textCursor().hasSelection();
-    const QAbstractItemView *view = currentSelectionView();
-    return view && view->selectionModel() && !view->selectionModel()->selectedIndexes().isEmpty();
+    if (auto* text = focusedText())
+        return text == detailTitle_ || text == detailSummary_ ? !text->text().empty() : text->hasSelection();
+    const auto* grid = selectionGrid();
+    return grid && grid->hasSelection();
 }
 
-namespace {
-QString pivotToken(QString token)
+std::string ResultWidget::selectionText() const
 {
-    static const QRegularExpression prefix(R"(^[+?~-]?(?:include|ip4|ip6|a|mx|mailto|dns):)",
-                                           QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression port(R"(^\d{1,5}$)");
-    static const QRegularExpression mask(R"(/\d{1,3}$)");
-    if (token.contains("://"))
-        return QUrl(token, QUrl::StrictMode).host();
-    token.remove(prefix);
-    if (token.contains('@'))
-        token = token.section('@', -1);
-    token.remove(mask);
-    if (token.count(':') == 1 && port.match(token.section(':', 1)).hasMatch())
-        token = token.section(':', 0, 0);
-    if (token.startsWith("*."))
-        token.remove(0, 2);
-    if (token.endsWith('.'))
-        token.chop(1);
-    return token;
+    if (auto* text = focusedText())
+        return text == detailTitle_ || text == detailSummary_ ? detailText(*text) : text->selectedText();
+    const auto* grid = selectionGrid();
+    return grid ? grid->selectedText() : "";
 }
 
-bool isPivotTarget(const QString &token)
+ResultWidget::MenuItem ResultWidget::copyAction(std::string label, std::string text)
 {
-    static const QRegularExpression host(
-        R"(^(?:[\p{L}\p{N}_](?:[\p{L}\p{N}_-]{0,61}[\p{L}\p{N}_])?\.)+(?:\p{L}{2,63}|xn--[a-z0-9-]{1,59})$)",
-        QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression asn(R"(^AS\d+$)", QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression ipv4(R"(^(?:\d{1,3}\.){3}\d{1,3}$)");
-    // Report keys and finding IDs can look like hostnames in structured evidence.
-    static const QRegularExpression metadata(
-        R"(^(?:security\.txt|ct\.history|delegation\.lame|change\.completeness|)"
-        R"(dns\.(?:available|compare|delegation|dnssec|inventory|nameservers|query|remote|tlsa|trace|transfer)|)"
-        R"(mail\.(?:smtp|null_mx|dmarc\.(?:alignment|external|invalid|missing|policy)|spf\.analysis|mta_sts\.(?:mx|policy))|)"
-        R"(network\.(?:reachability|rpki\.invalid)|)"
-        R"(registration\.(?:available|expiration)|tls\.(?:expiry|expiration|caa\.mismatch)|)"
-        R"(web\.(?:http|tls|accessibility\.(?:forms|images|language)|delivery\.(?:assets|compression|html_minification|third_party)|)"
-        R"(homepage\.(?:html|response)|security\.(?:headers|transport)|security_txt\.expired|seo\.(?:indexing|metadata)))$)",
-        QRegularExpression::CaseInsensitiveOption);
-    if (token.contains(':'))
-        return QUrl("http://[" + token + "]", QUrl::StrictMode).isValid();
-    if (ipv4.match(token).hasMatch())
-        return QUrl("http://" + token, QUrl::StrictMode).host() == token;
-    return asn.match(token).hasMatch() || (host.match(token).hasMatch() && !metadata.match(token).hasMatch());
-}
-
-QStringList pivotTargets(const QString &text, bool handle, bool asn)
-{
-    if (handle && !text.trimmed().isEmpty())
-        return {text.trimmed()};
-    if (asn && text.toUInt())
-        return {"AS" + text.trimmed()};
-    static const QRegularExpression separators(R"([\s,;=()\[\]"<>]+)");
-    QStringList targets;
-    for (const auto &part : text.split(separators, Qt::SkipEmptyParts)) {
-        const auto token = pivotToken(part);
-        if (isPivotTarget(token) && !targets.contains(token, Qt::CaseInsensitive))
-            targets.append(token);
-        if (targets.size() == 12)
-            break;
-    }
-    return targets;
-}
-}
-
-void ResultWidget::showItemContextMenu(QAbstractItemView *view, const QPoint &position)
-{
-    if (!view || !view->selectionModel())
-        return;
-    const QModelIndex clicked = view->indexAt(position);
-    if (!clicked.isValid())
-        return;
-    if (view->selectionModel()->isSelected(clicked))
-        view->selectionModel()->setCurrentIndex(clicked, QItemSelectionModel::NoUpdate);
-    else
-        view->selectionModel()->setCurrentIndex(clicked, QItemSelectionModel::ClearAndSelect);
-
-    const QUrl link = view == m_research ? researchUrl(clicked) : QUrl();
-    const QString hostname = view == m_related
-        ? clicked.siblingAtColumn(0).data(Qt::DisplayRole).toString() : QString();
-    const QString selected = selectedItemViewText(view);
-    if (link.isEmpty() && hostname.isEmpty() && selected.isEmpty())
-        return;
-
-    auto *menu = new QMenu(this);
-    menu->setAttribute(Qt::WA_DeleteOnClose);
-    connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
-    const QPointer<ResultWidget> guard(this);
-    if (!link.isEmpty()) {
-        menu->addAction(tr("Open in Browser"), menu, [guard, link] {
-            if (guard)
-                ExternalLinks::open(link, guard.data());
+    return {std::move(label), [weak = nuski::WeakRef(*this), text = std::move(text)] {
+        weak.invoke([&](ResultWidget& widget) {
+            if (auto* ctx = widget.contextPtr())
+                ctx->copy(text);
         });
-        menu->addAction(tr("Copy Link"), menu, [guard, link] {
-            if (guard)
-                QGuiApplication::clipboard()->setText(link.toString());
-        });
+    }};
+}
+
+ResultWidget::Menu ResultWidget::pivotActions(const std::string& target)
+{
+    static constexpr std::pair<const char*, const char*> actions[] = {
+        {"Lookup in New Tab", "registration"}, {"Inspect in New Tab", "inspect"},
+        {"Diagnose in New Tab", "diagnose"}, {"Investigate in New Tab", "investigate"},
+        {"DNS Query in New Tab", "dns.query"}
+    };
+    Menu items;
+    for (const auto& [label, operation] : actions) {
+        items.push_back({label, [weak = nuski::WeakRef(*this), target, op = std::string(operation)] {
+            weak.invoke([&](ResultWidget& widget) { widget.pivotRequested.emit(target, op); });
+        }});
     }
-    if (!hostname.isEmpty()) {
-        menu->addAction(tr("Investigate %1").arg(hostname), menu, [guard, hostname] {
-            if (guard)
-                emit guard->investigateRequested(hostname);
-        });
+    return items;
+}
+
+ResultWidget::Menu ResultWidget::contextMenuItems(DataGridView& grid, std::size_t r, std::size_t c)
+{
+    if (r >= grid.rowCount() || c >= grid.columns().size() || !grid.row(r).selectable)
+        return {};
+    if (!grid.selectedCells().contains({r, c}))
+        grid.selectCell(r, c);
+    const auto& cells = grid.row(r).cells;
+    if (c >= cells.size())
+        return {};
+    const auto& label = cells[0].text;
+    Menu items;
+    const auto weak = nuski::WeakRef(*this);
+    if (&grid == grids_[Research]) {
+        const auto url = linkAt(grid, r);
+        if (!url.empty()) {
+            items.push_back({"Open in Browser", [weak, url] {
+                weak.invoke([&](ResultWidget& widget) { widget.openLink(url); });
+            }});
+            items.push_back(copyAction("Copy Link", url));
+        }
     }
-    const auto label = clicked.siblingAtColumn(0).data().toString();
-    const bool handle = (view == m_contacts && clicked.column() == 2)
-        || (view == m_overview && clicked.column() == 1 && label == tr("Handle"));
-    const bool asn = (view == m_overview && clicked.column() == 1 && label == "ASN")
-        || (view == m_evidence && clicked.column() == 3 && clicked.siblingAtColumn(2).data() == "Origin ASN")
-        || (view == m_related && clicked.column() == 7);
-    const auto targets = pivotTargets(clicked.data().toString(), handle, asn);
-    auto *group = targets.size() > 1 ? menu->addMenu(tr("Pivot…")) : nullptr;
-    for (const auto &target : targets) {
-        QMenu *pivots = group ? group->addMenu(target) : menu;
-        const auto addPivot = [this, pivots, target](const QString &text, const QString &operation) {
-            pivots->addAction(text, this, [this, target, operation] { emit pivotRequested(target, operation); });
-        };
-        addPivot(tr("Lookup in New Tab"), "registration");
-        addPivot(tr("Inspect in New Tab"), "inspect");
-        addPivot(tr("Diagnose in New Tab"), "diagnose");
-        addPivot(tr("Investigate in New Tab"), "investigate");
-        addPivot(tr("DNS Query in New Tab"), "dns.query");
+    if (&grid == grids_[Related] && !label.empty()) {
+        items.push_back({"Investigate " + label, [weak, hostname = label] {
+            weak.invoke([&](ResultWidget& widget) { widget.investigateRequested.emit(hostname); });
+        }});
     }
-    if (!selected.isEmpty()) {
-        if (!menu->actions().isEmpty())
+    const bool handle = (&grid == grids_[Contacts] && c == 2)
+        || (&grid == grids_[Overview] && c == 1 && label == "Handle");
+    const bool asn = (&grid == grids_[Overview] && c == 1 && label == "ASN")
+        || (&grid == evidence_ && c == 3 && cells[2].text == "Origin ASN")
+        || (&grid == grids_[Related] && c == 7);
+    const auto targets = ReportView::pivotTargets(cells[c].text, handle, asn);
+    if (targets.size() == 1) {
+        auto actions = pivotActions(targets.front());
+        items.insert(items.end(), std::make_move_iterator(actions.begin()), std::make_move_iterator(actions.end()));
+    } else if (!targets.empty()) {
+        MenuItem chooser{"Pivot…"};
+        for (const auto& target : targets)
+            chooser.children.push_back({target, {}, pivotActions(target)});
+        items.push_back(std::move(chooser));
+    }
+    auto text = grid.selectedText();
+    if (!text.empty()) {
+        if (!items.empty())
+            items.emplace_back();
+        items.push_back(copyAction(grid.selectedCells().size() > 1 ? "Copy Selection" : "Copy", std::move(text)));
+    }
+    return items;
+}
+
+void ResultWidget::showMenu(Menu items, RectF anchor)
+{
+    auto* overlays = OverlayStack::ancestor(*this);
+    auto* ctx = contextPtr();
+    if (!overlays || !ctx || items.empty())
+        return;
+    auto menu = std::make_unique<PopupMenu>();
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (items[i].label.empty())
             menu->addSeparator();
-        const bool multiple = view->selectionModel()->selectedIndexes().size() > 1;
-        menu->addAction(multiple ? tr("Copy Selection") : tr("Copy"), menu, [guard, selected] {
-            if (guard)
-                QGuiApplication::clipboard()->setText(selected);
-        });
-    }
-    menu->popup(view->viewport()->mapToGlobal(position));
-}
-
-void ResultWidget::showLabelContextMenu(QLabel *label, const QPoint &position)
-{
-    if (!label)
-        return;
-    const QString selected = label->selectedText();
-    const QString text = selected.isEmpty() ? label->text() : selected;
-    if (text.isEmpty())
-        return;
-    auto *menu = new QMenu(this);
-    menu->setAttribute(Qt::WA_DeleteOnClose);
-    connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
-    const QPointer<QLabel> guard(label);
-    menu->addAction(tr("Copy"), menu, [guard, text] {
-        if (guard)
-            QGuiApplication::clipboard()->setText(text);
-    });
-    menu->popup(label->mapToGlobal(position));
-}
-
-QString ResultWidget::currentTarget() const
-{
-    return m_item.value(QStringLiteral("input")).toString();
-}
-
-QString ResultWidget::currentRawSource() const
-{
-    return m_rawSource->currentData(Qt::UserRole).toString();
-}
-
-bool ResultWidget::hasRawSource() const
-{
-    return m_rawSource->count() > 0 && !currentRawSource().isEmpty();
-}
-
-int ResultWidget::dnsRowCount() const
-{
-    return m_dns->rowCount();
-}
-
-int ResultWidget::relatedRowCount() const
-{
-    return m_related->rowCount();
-}
-
-void ResultWidget::setInvestigationLinkProviders(const QJsonArray &providers)
-{
-    m_researchPurposes.clear();
-    for (const QJsonValue &value : providers) {
-        const QJsonObject provider = value.toObject();
-        const QString label = provider.value(QStringLiteral("label")).toString();
-        if (!label.isEmpty())
-            m_researchPurposes.insert(label, provider.value(QStringLiteral("purpose")).toString());
-    }
-}
-
-void ResultWidget::populateOverview(const QJsonObject &result)
-{
-    m_overview->clear();
-    const QJsonObject query = result.value(QStringLiteral("query")).toObject();
-    const QJsonObject object = result.value(QStringLiteral("object")).toObject();
-    const QJsonObject route = result.value(QStringLiteral("route")).toObject();
-
-    auto *registration = addGroup(m_overview, tr("Registration"));
-    addValue(registration, tr("Name"), object.value(QStringLiteral("name")).toString(query.value(QStringLiteral("canonical")).toString()));
-    addValue(registration, tr("Unicode name"), object.value(QStringLiteral("unicode_name")).toString());
-    addValue(registration, tr("Handle"), object.value(QStringLiteral("handle")).toString());
-    addValue(registration, tr("Registrar"), object.value(QStringLiteral("registrar")).toString());
-    addValue(registration, tr("Registrar IANA ID"), details(object["registrar_iana_id"]));
-    addValue(registration, tr("Redactions"), details(object["redactions"]));
-    addValue(registration, tr("RDAP secure DNS"), details(object["secure_dns"]));
-    addValue(registration, tr("Parent links"), joined(object["parent_links"]));
-    for (const auto &field : {"start_address", "end_address", "country", "asn_type"})
-        addValue(registration, fieldLabel(field), details(object[field]));
-    addValue(registration, tr("Registry"), object.value(QStringLiteral("registry")).toString());
-    addValue(registration, tr("Status"), joined(object.value(QStringLiteral("status"))));
-    addValue(registration, QStringLiteral("DNSSEC"), object.value(QStringLiteral("dnssec")).toString());
-    addValue(registration, tr("Network"), object.value(QStringLiteral("network_type")).toString());
-    addValue(registration, QStringLiteral("CIDR"), joined(object.value(QStringLiteral("cidr"))));
-    addValue(registration, QStringLiteral("ASN"), object.value(QStringLiteral("asn")).toString());
-    addValue(registration, tr("ASN name"), object.value(QStringLiteral("asn_name")).toString());
-
-    const QJsonArray events = object.value(QStringLiteral("events")).toArray();
-    if (!events.isEmpty()) {
-        auto *timeline = addGroup(m_overview, tr("Timeline"));
-        for (const auto &event : consolidatedEvents(events))
-            addValue(timeline, event.first, event.second);
-        if (timeline->childCount() == 0)
-            delete timeline;
-    }
-
-    const QJsonArray nameservers = object.value(QStringLiteral("nameservers")).toArray();
-    if (!nameservers.isEmpty()) {
-        auto *group = addGroup(m_overview, tr("Nameservers"));
-        for (const QJsonValue &value : nameservers)
-            new QTreeWidgetItem(group, {value.toString()});
-    }
-
-    auto *source = addGroup(m_overview, tr("Source"));
-    addValue(source, tr("Protocol"), route.value(QStringLiteral("protocol")).toString().toUpper());
-    addValue(source, tr("Authority"), route.value(QStringLiteral("endpoint")).toString());
-    addValue(source, tr("Discovery"), route.value(QStringLiteral("discovery_source")).toString());
-    addValue(source, tr("Reason"), route.value(QStringLiteral("reason")).toString());
-    addValue(source, tr("Retrieved"), result.value(QStringLiteral("retrieved_at")).toString());
-
-    const QJsonArray notices = object.value(QStringLiteral("notices")).toArray();
-    if (!notices.isEmpty()) {
-        auto *noticeGroup = addGroup(m_overview, tr("Notices (%1)").arg(notices.size()));
-        noticeGroup->setExpanded(false);
-        for (const QJsonValue &value : notices) {
-            const QJsonObject notice = value.toObject();
-            auto *entry = new QTreeWidgetItem(noticeGroup, {notice.value(QStringLiteral("title")).toString()});
-            addValue(entry, tr("Description"), joined(notice.value(QStringLiteral("description"))));
-            addValue(entry, tr("Links"), joined(notice.value(QStringLiteral("links"))));
-        }
-    }
-}
-
-void ResultWidget::populateInvestigationOverview(const QJsonObject &report)
-{
-    const QJsonObject investigation = report.value(QStringLiteral("investigation")).toObject();
-    if (investigation.isEmpty())
-        return;
-
-    struct CategorySummary {
-        QString label;
-        QString key;
-    };
-    const QList<CategorySummary> categories{
-        {tr("Web platform"), QStringLiteral("platform")},
-        {tr("Commerce"), QStringLiteral("commerce")},
-        {tr("Plugins and forms"), QStringLiteral("extensions")},
-        {tr("Theme"), QStringLiteral("themes")},
-        {tr("Optimization"), QStringLiteral("optimization")},
-        {tr("Server / edge"), QStringLiteral("server")},
-        {tr("Hosting"), QStringLiteral("hosting")},
-        {tr("Network owner"), QStringLiteral("network")},
-        {tr("DNS provider"), QStringLiteral("dns")},
-        {tr("Mail"), QStringLiteral("mail")},
-        {tr("Analytics / security"), QStringLiteral("analytics_security")},
-        {tr("Other"), QStringLiteral("other")},
-    };
-    QList<QStringList> values(categories.size());
-    for (const QJsonValue &value : investigation.value(QStringLiteral("components")).toArray()) {
-        const QJsonObject component = value.toObject();
-        const QString confidence = component.value(QStringLiteral("confidence")).toString().trimmed().toLower();
-        if (confidence != QStringLiteral("high") && confidence != QStringLiteral("medium"))
-            continue;
-        const QString name = component.value(QStringLiteral("name")).toString().trimmed();
-        if (name.isEmpty())
-            continue;
-        const QString category = component.value(QStringLiteral("category")).toString().trimmed().toLower();
-        QString summaryKey = technologyGroupKey(component);
-        if (summaryKey == QStringLiteral("web_application") || summaryKey == QStringLiteral("framework"))
-            summaryKey = QStringLiteral("platform");
-        else if (summaryKey == QStringLiteral("web_server") || summaryKey == QStringLiteral("edge"))
-            summaryKey = QStringLiteral("server");
-        else if (summaryKey == QStringLiteral("analytics") || summaryKey == QStringLiteral("security"))
-            summaryKey = QStringLiteral("analytics_security");
-        int categoryIndex = categories.size() - 1;
-        for (int index = 0; index < categories.size(); ++index) {
-            if (categories.at(index).key == summaryKey || categories.at(index).key == category) {
-                categoryIndex = index;
-                break;
-            }
-        }
-        bool duplicate = false;
-        for (const QString &existing : values.at(categoryIndex)) {
-            if (existing.compare(name, Qt::CaseInsensitive) == 0) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (!duplicate)
-            values[categoryIndex].append(name);
-    }
-
-    auto *group = addGroup(m_overview, tr("Technology & infrastructure"));
-    for (int index = 0; index < categories.size(); ++index) {
-        const QStringList names = values.at(index);
-        if (names.isEmpty())
-            continue;
-        QString display = names.mid(0, 3).join(QStringLiteral(", "));
-        if (names.size() > 3)
-            display += tr(" +%1").arg(names.size() - 3);
-        auto *row = new QTreeWidgetItem(group, {categories.at(index).label, display});
-        row->setToolTip(1, names.join(QLatin1Char('\n')));
-    }
-    if (group->childCount() == 0)
-        addValue(group, tr("Profile"), investigation.value(QStringLiteral("summary")).toString());
-    if (group->childCount() == 0) {
-        delete group;
-        return;
-    }
-
-    const int currentIndex = m_overview->indexOfTopLevelItem(group);
-    QTreeWidgetItem *detached = m_overview->takeTopLevelItem(currentIndex);
-    m_overview->insertTopLevelItem(qMin(1, m_overview->topLevelItemCount()), detached);
-
-    const QJsonObject homepage = investigation.value(QStringLiteral("homepage")).toObject();
-    if (homepage.isEmpty())
-        return;
-    const QJsonObject assets = homepage.value(QStringLiteral("assets")).toObject();
-    const QJsonObject metadata = homepage.value(QStringLiteral("metadata")).toObject();
-    const QJsonObject security = homepage.value(QStringLiteral("security")).toObject();
-    const QJsonObject accessibility = homepage.value(QStringLiteral("accessibility")).toObject();
-    auto *homepageGroup = addGroup(m_overview, tr("Homepage observations"));
-    QStringList responseParts{
-        QString::number(homepage.value(QStringLiteral("status")).toInt()),
-        homepage.value(QStringLiteral("http_version")).toString(),
-        homepage.value(QStringLiteral("content_encoding")).toString(),
-        byteCount(homepage.value(QStringLiteral("decoded_bytes")).toInt()),
-    };
-    responseParts.removeAll(QString());
-    addValue(homepageGroup, tr("Response"), responseParts.join(QStringLiteral(" · ")));
-    const bool markupAnalyzed = homepage.value(QStringLiteral("markup_analyzed")).toBool();
-    if (markupAnalyzed) {
-        addValue(homepageGroup, tr("Delivery"),
-                 tr("HTML %1 · %2 scripts (%3 potentially blocking) · %4 styles · %5 third-party origins")
-                     .arg(homepage.value(QStringLiteral("html_minification")).toString())
-                     .arg(assets.value(QStringLiteral("scripts")).toInt())
-                     .arg(assets.value(QStringLiteral("potentially_blocking_scripts")).toInt())
-                     .arg(assets.value(QStringLiteral("stylesheets")).toInt())
-                     .arg(assets.value(QStringLiteral("third_party_origin_total")).toInt()));
-        addValue(homepageGroup, tr("SEO basics"),
-                 tr("title %1 · description %2 · canonical %3 · viewport %4 · H1 %5 · JSON-LD %6")
-                     .arg(yesNo(metadata.value(QStringLiteral("title")).toBool()))
-                     .arg(yesNo(metadata.value(QStringLiteral("meta_description")).toBool()))
-                     .arg(yesNo(!metadata.value(QStringLiteral("canonical_url")).toString().isEmpty()))
-                     .arg(yesNo(metadata.value(QStringLiteral("viewport")).toBool()))
-                     .arg(metadata.value(QStringLiteral("h1_count")).toInt())
-                     .arg(metadata.value(QStringLiteral("structured_data")).toInt()));
-    } else {
-        addValue(homepageGroup, tr("Markup"), tr("Not analyzed; only response-header observations are available."));
-    }
-    int securityHeaders = 0;
-    for (const QString &key : {QStringLiteral("hsts"), QStringLiteral("csp"), QStringLiteral("frame_protection"),
-                               QStringLiteral("no_sniff"), QStringLiteral("referrer_policy"), QStringLiteral("permissions_policy")})
-        securityHeaders += security.value(key).toBool() ? 1 : 0;
-    addValue(homepageGroup, tr("Security headers"),
-             tr("%1 of 6 observed · HTTPS %2 · mixed-content references %3")
-                 .arg(securityHeaders).arg(yesNo(security.value(QStringLiteral("https")).toBool()))
-                 .arg(security.value(QStringLiteral("mixed_content_references")).toInt()));
-    if (markupAnalyzed) {
-        addValue(homepageGroup, tr("Accessibility markers"),
-                 tr("language %1 · missing alt %2/%3 · unlabeled controls %4/%5")
-                     .arg(yesNo(accessibility.value(QStringLiteral("language")).toBool()))
-                     .arg(accessibility.value(QStringLiteral("images_missing_alt")).toInt())
-                     .arg(assets.value(QStringLiteral("images")).toInt())
-                     .arg(accessibility.value(QStringLiteral("form_controls_missing_label")).toInt())
-                     .arg(accessibility.value(QStringLiteral("form_controls")).toInt()));
-    }
-    const int homepageIndex = m_overview->indexOfTopLevelItem(homepageGroup);
-    QTreeWidgetItem *homepageDetached = m_overview->takeTopLevelItem(homepageIndex);
-    m_overview->insertTopLevelItem(qMin(2, m_overview->topLevelItemCount()), homepageDetached);
-}
-
-void ResultWidget::populateDNS(const QJsonObject &result)
-{
-    m_dns->setSortingEnabled(false);
-    m_dns->setRowCount(0);
-    const QJsonArray rawRecords = result.value(QStringLiteral("dns")).toObject().value(QStringLiteral("records")).toArray();
-    const QJsonObject inventory{{QStringLiteral("records"), rawRecords}};
-    const QJsonArray records = operationRecords(QJsonObject{{QStringLiteral("inventory"), inventory}});
-    m_dns->setRowCount(records.size());
-    for (int row = 0; row < records.size(); ++row) {
-        const QJsonObject record = records.at(row).toObject();
-        m_dns->setItem(row, 0, new QTableWidgetItem(record.value(QStringLiteral("type")).toString()));
-        m_dns->setItem(row, 1, new QTableWidgetItem(record.value(QStringLiteral("name")).toString()));
-        auto *ttl = new QTableWidgetItem;
-        ttl->setData(Qt::DisplayRole, record.value(QStringLiteral("ttl")).toInt());
-        m_dns->setItem(row, 2, ttl);
-        m_dns->setItem(row, 3, new QTableWidgetItem(record.value(QStringLiteral("value")).toString()));
-    }
-    m_dns->setSortingEnabled(true);
-}
-
-void ResultWidget::populateReportDNS(const QJsonObject &report)
-{
-    const auto dns = reportDNS(report);
-    auto hygiene = dns["dnssec_hygiene"].toObject();
-    hygiene.remove("findings");
-    if (!hygiene.isEmpty()) {
-        auto *group = addGroup(m_overview, tr("DNSSEC hygiene"));
-        for (auto it = hygiene.constBegin(); it != hygiene.constEnd(); ++it)
-            addValue(group, fieldLabel(it.key()), details(it.value()));
-    }
-    m_dns->setSortingEnabled(false);
-    m_dns->setRowCount(0);
-    const QJsonArray records = operationRecords(dns);
-    m_dns->setRowCount(records.size());
-    for (int row = 0; row < records.size(); ++row) {
-        const QJsonObject record = records.at(row).toObject();
-        m_dns->setItem(row, 0, new QTableWidgetItem(record.value(QStringLiteral("type")).toString()));
-        m_dns->setItem(row, 1, new QTableWidgetItem(record.value(QStringLiteral("name")).toString()));
-        auto *ttl = new QTableWidgetItem;
-        ttl->setData(Qt::DisplayRole, record.value(QStringLiteral("ttl")).toInt());
-        m_dns->setItem(row, 2, ttl);
-        m_dns->setItem(row, 3, new QTableWidgetItem(record.value(QStringLiteral("value")).toString()));
-    }
-    m_dns->setSortingEnabled(true);
-}
-
-void ResultWidget::populateCompare(const QJsonObject &report)
-{
-    m_compare->setSortingEnabled(false);
-    m_compare->setRowCount(0);
-    const QJsonObject dns = reportDNS(report);
-    const QJsonArray differences = dns.value(QStringLiteral("differences")).toArray();
-    if (dns.value(QStringLiteral("mode")).toString() != QStringLiteral("compare") && differences.isEmpty()
-        && !dns.contains("consensus_groups") && !dns.contains("consensus_split")) {
-        m_compare->setSortingEnabled(true);
-        return;
-    }
-
-    QHash<QString, QJsonObject> differencesByQuery;
-    QHash<QString, QJsonObject> legacyDifferencesByResolver;
-    for (const QJsonValue &value : differences) {
-        const QJsonObject difference = value.toObject();
-        if (difference.value(QStringLiteral("name")).toString().isEmpty())
-            legacyDifferencesByResolver.insert(difference.value(QStringLiteral("resolver")).toString(), difference);
         else
-            differencesByQuery.insert(comparisonKey(difference), difference);
+            menu->addItem(std::to_string(i), items[i].label);
     }
+    menu->keep(menu->triggered.connect([weak = nuski::WeakRef(*this), items = std::move(items), anchor]
+                                      (const std::string& key) {
+        const auto& item = items.at(std::stoul(key));
+        if (item.trigger)
+            item.trigger();
+        else if (!item.children.empty())
+            weak.invoke([&](ResultWidget& widget) { widget.showMenu(item.children, anchor); });
+    }));
+    overlays->push(std::move(menu), *ctx, anchor);
+}
 
-    const auto addRow = [this](const QString &query, const QString &resolver, const QString &result, const QString &details) {
-        const int row = m_compare->rowCount();
-        m_compare->insertRow(row);
-        m_compare->setItem(row, 0, new QTableWidgetItem(query));
-        m_compare->setItem(row, 1, new QTableWidgetItem(resolver));
-        m_compare->setItem(row, 2, new QTableWidgetItem(result));
-        m_compare->setItem(row, 3, new QTableWidgetItem(details));
-    };
-
-    const QJsonArray messages = dns.value(QStringLiteral("messages")).toArray();
-    QHash<QString, QSet<QString>> usableResolversByQuery;
-    for (int index = 0; index < messages.size(); ++index) {
-        const QJsonObject message = messages.at(index).toObject();
-        if (!message.value(QStringLiteral("error")).toString().trimmed().isEmpty())
-            continue;
-        const QString resolver = message.value(QStringLiteral("resolver")).toString().trimmed();
-        usableResolversByQuery[comparisonQueryKey(message)].insert(
-            resolver.isEmpty() ? QStringLiteral("#%1").arg(index) : resolver);
-    }
-
-    for (const QJsonValue &value : messages) {
-        const QJsonObject message = value.toObject();
-        const QString resolver = message.value(QStringLiteral("resolver")).toString();
-        const QString query = (message.value(QStringLiteral("name")).toString() + QLatin1Char(' ')
-                               + message.value(QStringLiteral("type")).toString()).trimmed();
-        QJsonObject difference = differencesByQuery.take(comparisonKey(message));
-        if (difference.isEmpty())
-            difference = legacyDifferencesByResolver.take(resolver);
-        const QString error = message.value(QStringLiteral("error")).toString();
-        if (!error.isEmpty()) {
-            addRow(query, resolver, tr("Failed"), error);
-        } else if (!difference.isEmpty()) {
-            addRow(query, resolver, tr("Different"), differenceDetails(difference));
-        } else if (usableResolversByQuery.value(comparisonQueryKey(message)).size() >= 2) {
-            addRow(query, resolver, tr("Agrees"), comparisonDetails(message));
-        } else {
-            addRow(query, resolver, tr("Single response"), comparisonDetails(message));
+bool ResultWidget::onPointer(const PointerButtonEvent& event, UiContext&)
+{
+    if (event.button != MouseButton::Right || !event.pressed || !pages_.active || views_.active != Stack)
+        return false;
+    for (const auto* text : {detailTitle_, detailSummary_}) {
+        if (contains(text->bounds, event.x, event.y) && !text->text().empty()) {
+            showMenu({copyAction("Copy", detailText(*text))}, {event.x, event.y, 1, 1});
+            return true;
         }
     }
-
-    const auto addUnmatchedDifference = [&addRow](const QJsonObject &difference) {
-        const QString query = (difference.value(QStringLiteral("name")).toString() + QLatin1Char(' ')
-                               + difference.value(QStringLiteral("type")).toString()).trimmed();
-        addRow(query, difference.value(QStringLiteral("resolver")).toString(), QObject::tr("Different"), differenceDetails(difference));
-    };
-    for (const QJsonObject &difference : differencesByQuery)
-        addUnmatchedDifference(difference);
-    for (const QJsonObject &difference : legacyDifferencesByResolver)
-        addUnmatchedDifference(difference);
-    for (const auto &value : dns["consensus_groups"].toArray()) {
-        const auto group = value.toObject();
-        addRow(group["name"].toString() + " " + group["type"].toString(), joined(group["resolvers"]),
-               group["selected"].toBool() ? tr("Selected consensus") : tr("Consensus group"), details(group["answers"]));
-    }
-    if (dns.contains("consensus_split") || dns.contains("consensus_answers"))
-        addRow(tr("Consensus"), {}, dns["consensus_split"].toBool() ? tr("Split") : tr("United"), details(dns["consensus_answers"]));
-    if (m_compare->rowCount() == 0)
-        addRow({}, tr("All resolvers"), tr("No comparable responses"), tr("At least two successful resolver responses are required to compare answers."));
-    m_compare->setSortingEnabled(true);
-}
-
-void ResultWidget::populateDelegation(const QJsonObject &report)
-{
-    m_delegation->setSortingEnabled(false);
-    QJsonObject delegation = reportDNS(report);
-    const QJsonObject diagnosisDelegation = report.value(QStringLiteral("diagnosis")).toObject().value(QStringLiteral("delegation")).toObject();
-    if (!diagnosisDelegation.isEmpty())
-        delegation = diagnosisDelegation;
-    const QJsonArray trace = delegation.value(QStringLiteral("trace")).toArray();
-    m_delegation->setRowCount(trace.size());
-    for (int row = 0; row < trace.size(); ++row) {
-        const QJsonObject hop = trace.at(row).toObject();
-        m_delegation->setItem(row, 0, new QTableWidgetItem(QString::number(row + 1)));
-        m_delegation->setItem(row, 1, new QTableWidgetItem(hop.value(QStringLiteral("zone")).toString()));
-        m_delegation->setItem(row, 2, new QTableWidgetItem(hop.value(QStringLiteral("server")).toString()));
-        m_delegation->setItem(row, 3, new QTableWidgetItem(hop.value(QStringLiteral("error")).toString(hop.value(QStringLiteral("rcode")).toString())));
-        m_delegation->setItem(row, 4, new QTableWidgetItem(joined(hop.value(QStringLiteral("nameservers")))));
-        m_delegation->setItem(row, 5, new QTableWidgetItem(joined(hop.value(QStringLiteral("addresses")))));
-    }
-    auto health = delegation.value("delegation_health").toObject(reportDNS(report)["delegation_health"].toObject());
-    health.remove("findings");
-    if (!health.isEmpty()) {
-        const int row = m_delegation->rowCount();
-        m_delegation->insertRow(row);
-        auto summary = health;
-        for (const auto *key : {"zone", "lame_servers", "child_ns", "addresses"})
-            summary.remove(key);
-        const QStringList fields{tr("Health"), health["zone"].toString(), joined(health["lame_servers"]),
-                                 details(summary), joined(health["child_ns"]), details(health["addresses"])};
-        for (int col = 0; col < fields.size(); ++col)
-            m_delegation->setItem(row, col, new QTableWidgetItem(fields.at(col)));
-    }
-    m_delegation->setSortingEnabled(true);
-}
-
-void ResultWidget::populateServices(const QJsonObject &report)
-{
-    m_services->setSortingEnabled(false);
-    m_services->setRowCount(0);
-    const QJsonObject diagnosis = report.value(QStringLiteral("diagnosis")).toObject();
-    const auto addRow = [this](const QString &category, const QString &endpoint, const QString &result, const QString &details) {
-        const int row = m_services->rowCount();
-        m_services->insertRow(row);
-        m_services->setItem(row, 0, new QTableWidgetItem(category));
-        m_services->setItem(row, 1, new QTableWidgetItem(endpoint));
-        m_services->setItem(row, 2, new QTableWidgetItem(result));
-        m_services->setItem(row, 3, new QTableWidgetItem(details));
-    };
-    const auto policies = diagnosis["policies"].toObject();
-    for (auto it = policies.begin(); it != policies.end(); ++it)
-        addRow(fieldLabel(it.key()), diagnosis["domain"].toString(), tr("Published"), details(it.value()));
-    for (const auto &key : {"spf", "dmarc", "tlsa", "null_mx", "mta_sts"}) {
-        if (diagnosis.contains(key))
-            addRow(fieldLabel(key), diagnosis["domain"].toString(), tr("Analysis"), details(diagnosis[key]));
-    }
-    auto probes = reportDNS(report)["remote"].toArray();
-    for (const auto &remote : diagnosis["remote_probes"].toArray())
-        probes.append(remote);
-    for (const QJsonValue &value : probes) {
-        const QJsonObject probe = value.toObject();
-        addRow(tr("Globalping"), probe.value(QStringLiteral("location")).toString(),
-               probe.value(QStringLiteral("error")).toString(probe.value(QStringLiteral("status")).toString()),
-               details(probe));
-    }
-    for (const QJsonValue &value : diagnosis.value(QStringLiteral("reachability")).toArray()) {
-        const QJsonObject probe = value.toObject();
-        addRow(tr("Network"), probe.value(QStringLiteral("address")).toString(),
-               probe.value(QStringLiteral("reachable")).toBool() ? tr("Reachable") : tr("Failed"),
-               probe.value(QStringLiteral("error")).toString());
-    }
-    for (const QJsonValue &value : diagnosis.value(QStringLiteral("http")).toArray()) {
-        const QJsonObject probe = value.toObject();
-        addRow(QStringLiteral("HTTP"), probe.value(QStringLiteral("url")).toString(),
-               probe.value(QStringLiteral("error")).toString(QString::number(probe.value(QStringLiteral("status")).toInt())),
-               details(probe));
-    }
-    for (const QJsonValue &value : diagnosis.value(QStringLiteral("tls")).toArray()) {
-        const QJsonObject probe = value.toObject();
-        addRow(QStringLiteral("TLS"), probe.value(QStringLiteral("server_name")).toString(),
-               probe.value(QStringLiteral("verified")).toBool() ? tr("Verified") : tr("Failed"),
-               details(probe));
-    }
-    for (const QJsonValue &value : diagnosis.value(QStringLiteral("mail")).toArray()) {
-        const QJsonObject probe = value.toObject();
-        addRow(QStringLiteral("SMTP"), probe.value(QStringLiteral("host")).toString(),
-               probe.value(QStringLiteral("reachable")).toBool() ? tr("Reachable") : tr("Failed"),
-               details(probe));
-    }
-    for (const QJsonValue &value : diagnosis.value(QStringLiteral("services")).toArray()) {
-        const QJsonObject probe = value.toObject();
-        addRow(probe.value(QStringLiteral("source")).toString(),
-               probe.value(QStringLiteral("target")).toString() + QStringLiteral(":") + QString::number(probe.value(QStringLiteral("port")).toInt()),
-               probe.value(QStringLiteral("reachable")).toBool() ? tr("Reachable") : tr("Failed"),
-               probe.value(QStringLiteral("name")).toString());
-    }
-    for (const QJsonValue &value : diagnosis.value(QStringLiteral("path")).toArray()) {
-        const QJsonObject hop = value.toObject();
-        addRow(tr("Path hop %1").arg(hop.value(QStringLiteral("hop")).toInt()),
-               hop.value(QStringLiteral("address")).toString(),
-               hop.value(QStringLiteral("reached")).toBool() ? tr("Destination") : tr("Transit"),
-               hop.value(QStringLiteral("error")).toString());
-    }
-    m_services->setSortingEnabled(true);
-}
-
-void ResultWidget::populateInvestigation(const QJsonObject &report)
-{
-    m_stack->clear();
-    clearStackDetails();
-    m_related->setSortingEnabled(false);
-    m_related->setRowCount(0);
-    const QJsonObject investigation = report.value(QStringLiteral("investigation")).toObject();
-    if (investigation.isEmpty()) {
-        m_related->setSortingEnabled(true);
-        return;
-    }
-
-    QHash<QString, QTreeWidgetItem *> categories;
-    QTreeWidgetItem *firstLeaf = nullptr;
-    for (const QJsonValue &value : investigation.value(QStringLiteral("components")).toArray()) {
-        const QJsonObject component = value.toObject();
-        const QString categoryKey = technologyGroupKey(component);
-        QTreeWidgetItem *group = categories.value(categoryKey);
-        if (!group) {
-            group = addStackGroup(m_stack, technologyGroupLabel(categoryKey));
-            categories.insert(categoryKey, group);
-        }
-        QString technologyName = component.value(QStringLiteral("name")).toString();
-        const QString version = component.value(QStringLiteral("version")).toString();
-        if (!version.isEmpty())
-            technologyName += QStringLiteral(" ") + version;
-        QString role = component.value(QStringLiteral("role")).toString();
-        const QString parent = component.value(QStringLiteral("parent")).toString();
-        if (!parent.isEmpty())
-            role = role.isEmpty() ? parent : role + tr(" · %1").arg(parent);
-        auto *technology = new QTreeWidgetItem(group, {QString(), technologyName,
-                                                       role,
-                                                       component.value(QStringLiteral("confidence")).toString().toUpper()});
-        setStackPayload(technology, QStringLiteral("component"), component);
-        if (!firstLeaf)
-            firstLeaf = technology;
-    }
-
-    const QJsonArray networks = investigation.value(QStringLiteral("networks")).toArray();
-    if (!networks.isEmpty()) {
-        auto *group = addStackGroup(m_stack, tr("Network attribution"));
-        for (const QJsonValue &value : networks) {
-            const QJsonObject network = value.toObject();
-            auto *networkItem = new QTreeWidgetItem(group, {network.value(QStringLiteral("address")).toString(), network.value(QStringLiteral("provider")).toString(),
-                                                     tr("Network owner"), QStringLiteral("HIGH")});
-            setStackPayload(networkItem, QStringLiteral("network"), network);
-            if (!firstLeaf)
-                firstLeaf = networkItem;
-        }
-    }
-
-    const QJsonArray warnings = investigation.value(QStringLiteral("warnings")).toArray();
-    if (!warnings.isEmpty()) {
-        auto *group = addStackGroup(m_stack, tr("Notes"));
-        group->setExpanded(false);
-        for (const QJsonValue &value : warnings) {
-            auto *item = new QTreeWidgetItem(group, {tr("Note"), value.toString(), QString(), QString()});
-            setStackPayload(item, QStringLiteral("warning"), {{QStringLiteral("message"), value.toString()}});
-            if (!firstLeaf)
-                firstLeaf = item;
-        }
-    }
-
-    const QJsonArray related = investigation.value(QStringLiteral("related")).toArray();
-    m_related->setRowCount(related.size());
-    for (int row = 0; row < related.size(); ++row) {
-        const QJsonObject observation = related.at(row).toObject();
-        m_related->setItem(row, 0, new QTableWidgetItem(observation.value(QStringLiteral("hostname")).toString()));
-        m_related->setItem(row, 1, new QTableWidgetItem(observation.value(QStringLiteral("address")).toString()));
-        m_related->setItem(row, 2, new QTableWidgetItem(observation.value(QStringLiteral("first_seen")).toString()));
-        m_related->setItem(row, 3, new QTableWidgetItem(observation.value(QStringLiteral("last_seen")).toString()));
-        m_related->setItem(row, 4, new QTableWidgetItem(observation.value(QStringLiteral("current")).toString().toUpper()));
-        m_related->setItem(row, 5, new QTableWidgetItem(joined(observation.value(QStringLiteral("current_values")))));
-        QStringList sources{observation["provider"].toString().trimmed(), observation["source"].toString().trimmed()};
-        sources.removeAll({});
-        sources.removeDuplicates();
-        m_related->setItem(row, 6, new QTableWidgetItem(sources.join(" · ")));
-        m_related->setItem(row, 7, new QTableWidgetItem(details(observation["asn"])));
-        m_related->setItem(row, 8, new QTableWidgetItem(observation["record_type"].toString()));
-    }
-    const int total = investigation.value(QStringLiteral("related_total")).toInt(related.size());
-    m_tabs->setTabToolTip(m_tabs->indexOf(m_related), total > related.size()
-                             ? tr("Showing %1 of %2 passive observations. These are not ownership claims.").arg(related.size()).arg(total)
-                             : tr("Passive observations are historical provider data, not ownership claims."));
-    m_related->setSortingEnabled(true);
-    if (firstLeaf)
-        m_stack->setCurrentItem(firstLeaf);
-    AdaptiveItemView::refresh(m_stack);
-    AdaptiveItemView::refresh(m_related);
-}
-
-void ResultWidget::clearStackDetails()
-{
-    m_stackDetailTitle->setText(tr("Details"));
-    m_stackDetailSummary->setText(tr("Select a technology, network, link, or note to see its details."));
-    m_evidence->setSortingEnabled(false);
-    m_evidence->setRowCount(0);
-    m_evidence->setSortingEnabled(true);
-    m_evidence->setVisible(false);
-}
-
-void ResultWidget::showStackDetails(QTreeWidgetItem *item)
-{
-    const QString kind = item ? item->data(0, StackKindRole).toString() : QString();
-    const QJsonObject payload = stackPayload(item);
-    if (kind.isEmpty() || payload.isEmpty()) {
-        clearStackDetails();
-        return;
-    }
-
-    clearStackDetails();
-    m_evidence->setSortingEnabled(false);
-    const auto addEvidence = [this](const QString &source, const QString &subject,
-                                    const QString &field, const QString &value) {
-        if (value.trimmed().isEmpty())
-            return;
-        const int row = m_evidence->rowCount();
-        m_evidence->insertRow(row);
-        m_evidence->setItem(row, 0, new QTableWidgetItem(source));
-        m_evidence->setItem(row, 1, new QTableWidgetItem(subject));
-        m_evidence->setItem(row, 2, new QTableWidgetItem(field));
-        m_evidence->setItem(row, 3, new QTableWidgetItem(value));
-    };
-    if (kind == QStringLiteral("component")) {
-        QString title = payload.value(QStringLiteral("name")).toString();
-        if (!payload.value(QStringLiteral("version")).toString().isEmpty())
-            title += QStringLiteral(" ") + payload.value(QStringLiteral("version")).toString();
-        m_stackDetailTitle->setText(title);
-        QString summary = payload.value(QStringLiteral("summary")).toString();
-        if (summary.isEmpty())
-            summary = payload.value(QStringLiteral("role")).toString();
-        QStringList context;
-        if (!payload.value(QStringLiteral("parent")).toString().isEmpty())
-            context.append(tr("Parent: %1").arg(payload.value(QStringLiteral("parent")).toString()));
-        if (!payload.value(QStringLiteral("traits")).toArray().isEmpty())
-            context.append(tr("Traits: %1").arg(joined(payload.value(QStringLiteral("traits")))));
-        if (!payload.value(QStringLiteral("basis")).toArray().isEmpty())
-            context.append(tr("Basis: %1").arg(joined(payload.value(QStringLiteral("basis")))));
-        if (!context.isEmpty())
-            summary += QStringLiteral("\n") + context.join(QStringLiteral(" · "));
-        const int evidenceTotal = payload.value(QStringLiteral("evidence_total")).toInt(payload.value(QStringLiteral("evidence")).toArray().size());
-        if (evidenceTotal > payload.value(QStringLiteral("evidence")).toArray().size())
-            summary += tr("\nShowing %1 of %2 evidence signals.").arg(payload.value(QStringLiteral("evidence")).toArray().size()).arg(evidenceTotal);
-        m_stackDetailSummary->setText(summary);
-        for (const QJsonValue &value : payload.value(QStringLiteral("evidence")).toArray()) {
-            const QJsonObject evidence = value.toObject();
-            addEvidence(evidence.value(QStringLiteral("source")).toString(),
-                        evidence.value(QStringLiteral("subject")).toString(),
-                        evidence.value(QStringLiteral("field")).toString(),
-                        evidence.value(QStringLiteral("value")).toString());
-        }
-    } else if (kind == QStringLiteral("network")) {
-        const QString address = payload.value(QStringLiteral("address")).toString();
-        const QString provider = payload.value(QStringLiteral("provider")).toString();
-        m_stackDetailTitle->setText(provider.isEmpty() ? address : address + QStringLiteral(" — ") + provider);
-        const QString owner = payload.value(QStringLiteral("operator")).toString(payload.value(QStringLiteral("network_name")).toString());
-        m_stackDetailSummary->setText(owner.isEmpty() ? tr("Public network attribution") : tr("Registered operator: %1").arg(owner));
-        addEvidence(payload.value(QStringLiteral("source")).toString(), address, tr("Provider"), provider);
-        addEvidence(payload.value(QStringLiteral("source")).toString(), address, tr("Operator"), owner);
-        addEvidence(payload.value(QStringLiteral("source")).toString(), address, QStringLiteral("PTR"), joined(payload.value(QStringLiteral("ptr"))));
-        addEvidence(payload.value(QStringLiteral("source")).toString(), address, QStringLiteral("CIDR"), joined(payload.value(QStringLiteral("cidr"))));
-        addEvidence(payload.value(QStringLiteral("source")).toString(), address, tr("Country"), payload.value(QStringLiteral("country")).toString());
-        for (const auto &key : {"fcrdns", "cloud_provider", "cloud_service", "cloud_region", "cloud_prefix",
-                                "cloud_source", "origin_asn", "origin_source", "rpki_status"})
-            addEvidence(payload["source"].toString(), address, fieldLabel(key), details(payload[key]));
-    } else if (kind == QStringLiteral("warning")) {
-        m_stackDetailTitle->setText(tr("Note"));
-        m_stackDetailSummary->setText(payload.value(QStringLiteral("message")).toString());
-    }
-
-    m_evidence->setSortingEnabled(true);
-    m_evidence->setVisible(m_evidence->rowCount() > 0);
-    AdaptiveItemView::refresh(m_evidence);
-}
-
-void ResultWidget::populateResearch(const QJsonObject &report)
-{
-    m_research->clear();
-    const QJsonObject investigation = report.value(QStringLiteral("investigation")).toObject();
-    if (investigation.isEmpty()) {
-        updateResearchActions();
-        return;
-    }
-
-    QHash<QString, QTreeWidgetItem *> groups;
-    const auto appendLinks = [this, &groups](const QJsonArray &links) {
-        for (const QJsonValue &value : links) {
-            const QJsonObject link = value.toObject();
-            const QUrl url(link.value(QStringLiteral("url")).toString());
-            if (!url.isValid() || url.scheme() != QStringLiteral("https") || url.host().isEmpty() || !url.userInfo().isEmpty())
-                continue;
-            const QString targetType = link.value(QStringLiteral("type")).toString();
-            const QString target = link.value(QStringLiteral("value")).toString();
-            const QString key = targetType + QLatin1Char('\0') + target;
-            QTreeWidgetItem *group = groups.value(key);
-            if (!group) {
-                QString typeLabel = tr("Domain");
-                if (targetType == QStringLiteral("ip"))
-                    typeLabel = target.contains(QLatin1Char(':')) ? QStringLiteral("IPv6") : QStringLiteral("IPv4");
-                group = addStackGroup(m_research, typeLabel + QStringLiteral(" — ") + target);
-                groups.insert(key, group);
-            }
-            const QString label = link.value(QStringLiteral("label")).toString(tr("Research service"));
-            QString purpose = m_researchPurposes.value(label);
-            if (purpose.isEmpty())
-                purpose = tr("Manual investigation pivot");
-            auto *item = new QTreeWidgetItem(group, {label, purpose});
-            item->setData(0, Qt::UserRole, url.toString());
-            item->setToolTip(0, url.toString());
-            item->setToolTip(1, url.toString());
-        }
-    };
-
-    const auto security = investigation["security_txt"].toObject();
-    if (!security.isEmpty()) {
-        auto *group = addGroup(m_research, "security.txt");
-        for (auto it = security.begin(); it != security.end(); ++it)
-            addValue(group, fieldLabel(it.key()), details(it.value()));
-    }
-    appendLinks(investigation.value(QStringLiteral("links")).toArray());
-    for (const QJsonValue &value : investigation.value(QStringLiteral("networks")).toArray())
-        appendLinks(value.toObject().value(QStringLiteral("links")).toArray());
-    updateResearchActions();
-    AdaptiveItemView::refresh(m_research);
-}
-
-void ResultWidget::updateResearchActions()
-{
-    const bool valid = !researchUrl(m_research->currentIndex()).isEmpty();
-    m_openResearch->setEnabled(valid);
-    m_copyResearch->setEnabled(valid);
-}
-
-void ResultWidget::openSelectedResearchLink()
-{
-    const QUrl url = researchUrl(m_research->currentIndex());
-    if (!url.isEmpty())
-        ExternalLinks::open(url, this);
-}
-
-void ResultWidget::refreshViews()
-{
-    AdaptiveItemView::refresh(m_overview);
-    AdaptiveItemView::refresh(m_stack);
-    AdaptiveItemView::refresh(m_research);
-    for (QTableWidget *table : {m_dns, m_compare, m_delegation, m_services, m_findings,
-                                m_evidence, m_related, m_errors, m_contacts})
-        AdaptiveItemView::refresh(table);
-}
-
-void ResultWidget::populateFindings(const QJsonObject &report)
-{
-    m_findings->setSortingEnabled(false);
-    const auto findings = ReportView::findings(report);
-    m_findings->setRowCount(findings.size());
-    for (int row = 0; row < findings.size(); ++row) {
-        const QJsonObject finding = findings.at(row).toObject();
-        m_findings->setItem(row, 0, new QTableWidgetItem(finding.value(QStringLiteral("severity")).toString().toUpper()));
-        m_findings->item(row, 0)->setData(Qt::UserRole, finding);
-        m_findings->setItem(row, 1, new QTableWidgetItem(finding.value(QStringLiteral("title")).toString()));
-        m_findings->setItem(row, 2, new QTableWidgetItem(finding.value(QStringLiteral("summary")).toString()));
-    }
-    m_findings->setSortingEnabled(true);
-}
-
-void ResultWidget::populateErrors(const QJsonObject &report)
-{
-    m_errors->setSortingEnabled(false);
-    const QJsonArray errors = report.value(QStringLiteral("errors")).toArray();
-    m_errors->setRowCount(errors.size());
-    for (int row = 0; row < errors.size(); ++row) {
-        const QJsonObject error = errors.at(row).toObject();
-        m_errors->setItem(row, 0, new QTableWidgetItem(error.value(QStringLiteral("operation")).toString()));
-        m_errors->setItem(row, 1, new QTableWidgetItem(error.value(QStringLiteral("kind")).toString()));
-        m_errors->setItem(row, 2, new QTableWidgetItem(error.value(QStringLiteral("message")).toString()));
-    }
-    m_errors->setSortingEnabled(true);
-}
-
-void ResultWidget::populateContacts(const QJsonObject &result)
-{
-    m_contacts->setSortingEnabled(false);
-    m_contacts->setRowCount(0);
-    QJsonArray entities = result.value(QStringLiteral("object")).toObject().value(QStringLiteral("entities")).toArray();
-    for (int i = 0; i < entities.size(); ++i) {
-        for (const auto &child : entities.at(i).toObject()["entities"].toArray())
-            entities.append(child);
-    }
-    m_contacts->setRowCount(entities.size());
-    for (int row = 0; row < entities.size(); ++row) {
-        const QJsonObject entity = entities.at(row).toObject();
-        m_contacts->setItem(row, 0, new QTableWidgetItem(joined(entity.value(QStringLiteral("roles")))));
-        m_contacts->setItem(row, 1, new QTableWidgetItem(entity.value(QStringLiteral("name")).toString()));
-        m_contacts->setItem(row, 2, new QTableWidgetItem(entity.value(QStringLiteral("handle")).toString()));
-        m_contacts->setItem(row, 3, new QTableWidgetItem(entity.value(QStringLiteral("email")).toString()));
-        m_contacts->setItem(row, 4, new QTableWidgetItem(entity.value(QStringLiteral("phone")).toString()));
-        m_contacts->setItem(row, 6, new QTableWidgetItem(joined(entity["address"])));
-        m_contacts->setItem(row, 7, new QTableWidgetItem(details(entity["public_ids"])));
-        m_contacts->setItem(row, 5, new QTableWidgetItem(entity.value(QStringLiteral("organization")).toString()));
-    }
-    m_contacts->setSortingEnabled(true);
-}
-
-void ResultWidget::setRawSources(const QJsonArray &sources)
-{
-    m_item["raw_sources"] = sources;
-    m_item["raw_omitted"] = false;
-    populateRaw(sources);
-    m_tabs->setTabVisible(m_tabs->indexOf(m_rawPage), !sources.isEmpty());
-}
-
-void ResultWidget::populateRaw(const QJsonArray &sources)
-{
-    m_rawSource->clear();
-    for (const QJsonValue &value : sources) {
-        const QJsonObject source = value.toObject();
-        const QString label = source.value(QStringLiteral("protocol")).toString().toUpper()
-            + QStringLiteral(" — ") + source.value(QStringLiteral("endpoint")).toString();
-        m_rawSource->addItem(label, source.value(QStringLiteral("content")).toString());
-    }
-    m_rawText->setPlainText(m_rawSource->count() > 0 ? m_rawSource->itemData(0).toString() : QString());
-}
-
-void ResultWidget::activateFinding(int row)
-{
-    const auto *item = m_findings->item(row, 0);
-    if (!item)
-        return;
-    const auto finding = item->data(Qt::UserRole).toJsonObject();
-    const auto refs = joined(finding["evidence_refs"]);
-    const auto section = (finding["id"].toString() + " " + refs + " " + finding["title"].toString()).toLower();
-    const QList<QPair<QString, QWidget *>> routes{
-        {"delegation|glue|lame", m_delegation}, {"compare|consensus", m_compare},
-        {"security[_.]txt|research", m_researchPage}, {"related|ct[.]history|certificate.transparency", m_related},
-        {"rpki|cloud|stack|investigation|fcrdns", m_stackPage}, {"contact|abuse", m_contacts},
-        {"mail|tls|http|web|spf|dmarc|reachability|service|smtp|remote", m_services},
-        {"dnssec[.]|dnssec_hygiene", m_overview}, {"dns|caa|nameserver", m_dns}, {"network", m_stackPage}
-    };
-    QWidget *destination = m_overview;
-    for (const auto &route : routes) {
-        if (section.contains(QRegularExpression(route.first)) && m_tabs->isTabVisible(m_tabs->indexOf(route.second))) {
-            destination = route.second;
-            break;
-        }
-    }
-    m_tabs->setCurrentWidget(destination);
-    QStringList lines{tr("Evidence — %1").arg(finding["title"].toString()), finding["subject"].toString(),
-                      refs, details(finding["evidence"])};
-    lines.removeAll({});
-    if (lines.size() == 1)
-        lines.append(finding["summary"].toString());
-    m_findingEvidence->setPlainText(lines.join('\n'));
-    m_findingEvidence->show();
+    return false;
 }

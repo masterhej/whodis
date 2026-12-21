@@ -69,7 +69,7 @@ jobs:
           sh -n scripts/publish-aur-gui.sh
           sh -n scripts/package-gui-linux.sh
           sh -n scripts/render-community-packages.sh
-          sh -n scripts/collect-qt-licenses.sh
+          sh -n scripts/check-complexity.sh
           sh -n scripts/collect-go-licenses.sh
           sh -n scripts/bundle-sboms.sh
       - name: Test packaging validators
@@ -116,17 +116,6 @@ jobs:
           fi
           ruby -c "$package_test_dir/rendered/homebrew/whodis.rb"
           jq --exit-status '.version == "2.0.0"' "$package_test_dir/rendered/scoop/whodis.json"
-      - name: Exercise Qt SDK license collection
-        run: |
-          qt_license_fixture="$(mktemp -d)"
-          qt_license_output="$(mktemp -d)"
-          trap 'rm -rf -- "$qt_license_fixture" "$qt_license_output"' EXIT
-          cp /usr/share/common-licenses/LGPL-3 "$qt_license_fixture/LGPL-3.0-only.txt"
-          cp /usr/share/common-licenses/GPL-3 "$qt_license_fixture/GPL-3.0-only.txt"
-          QT_LICENSE_DIR="$qt_license_fixture" scripts/collect-qt-licenses.sh "$qt_license_output"
-          QT_LICENSE_DIR="$qt_license_fixture" scripts/collect-qt-licenses.sh "$qt_license_output"
-          test -s "$qt_license_output/LGPL-3.0-only.txt"
-          test -s "$qt_license_output/GPL-3.0-only.txt"
       - name: Exercise Go module license collection
         run: |
           go_license_output="$(mktemp -d)"
@@ -226,8 +215,9 @@ jobs:
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'Whodis staged files'
-          New-Item -ItemType Directory -Path "$stage/platforms", "$stage/licenses/nested" | Out-Null
-          foreach ($name in 'whodis-gui.exe', 'whodis-gui-engine.exe', 'platforms/qwindows.dll', 'licenses/nested/license.txt') {
+          New-Item -ItemType Directory -Path "$stage/Go-Licenses/nested" | Out-Null
+          foreach ($name in 'whodis-gui.exe', 'whodis-gui-engine.exe', 'THIRD_PARTY_NOTICES.md',
+              'Unicode-3.0.txt', 'Go-Licenses/MODULES.txt', 'Go-Licenses/nested/license.txt') {
             Set-Content -LiteralPath "$stage/$name" -Value "staged $name"
           }
           $manifest = Join-Path $env:RUNNER_TEMP 'uninstall.nsh'
@@ -241,7 +231,7 @@ jobs:
           & ./scripts/test-windows-installer.ps1 -SetupExe $setup -StageDir $stage -Makensis $makensis
 
   desktop-linux:
-    name: Test Qt desktop application
+    name: Test Nuski desktop application
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -249,23 +239,27 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: v2/go.sum
-      - name: Install Qt build dependencies
+      - name: Install desktop build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y appstream clang clang-tidy cmake desktop-file-utils ninja-build qt6-base-dev qt6-tools-dev-tools
+          sudo apt-get install -y appstream clang clang-tidy cmake desktop-file-utils ninja-build fonts-dejavu-core
       - name: Configure and build
-        run: cmake -S desktop -B build-gui -G Ninja -DWHODIS_VERSION=ci -DBUILD_TESTING=ON
+        run: |
+          cmake -S desktop -B build-gui -G Ninja \
+            -DWHODIS_VERSION=ci -DWHODIS_REQUIRE_PINNED_NUSKI=ON -DBUILD_TESTING=ON
       - run: cmake --build build-gui --parallel
       - name: Enforce C++ complexity guardrails
         run: scripts/check-complexity.sh cpp
-      - name: Test desktop widgets
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: ctest --test-dir build-gui --output-on-failure
-      - name: Build and test desktop widgets with sanitizers
+      - name: Test desktop application
+        run: |
+          ctest --test-dir build-gui --output-on-failure
+          timeout 60 build-gui/bin/whodis-gui --headless-audit
+      - name: Build and test desktop application with sanitizers
         run: |
           cmake -S desktop -B build-gui-sanitized -G Ninja \
             -DWHODIS_VERSION=ci \
+            -DWHODIS_REQUIRE_PINNED_NUSKI=ON \
+            -DNUSKI_SANITIZERS=ON \
             -DBUILD_TESTING=ON \
             -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' \
             -DCMAKE_EXE_LINKER_FLAGS='-fsanitize=address,undefined'
@@ -280,7 +274,9 @@ jobs:
       - name: Verify install layout and dependency notices
         run: |
           cmake --install build-gui --prefix "$RUNNER_TEMP/whodis-gui-install"
-          scripts/collect-qt-licenses.sh "$RUNNER_TEMP/whodis-gui-install/share/licenses/whodis-gui/Qt-Licenses"
+          test -s "$RUNNER_TEMP/whodis-gui-install/share/licenses/whodis-gui/THIRD_PARTY_NOTICES.md"
+          test -s "$RUNNER_TEMP/whodis-gui-install/share/licenses/whodis-gui/Unicode-3.0.txt"
+          test ! -e "$RUNNER_TEMP/whodis-gui-install/share/licenses/whodis-gui/Qt-Licenses"
           scripts/collect-go-licenses.sh "$RUNNER_TEMP/whodis-gui-install/share/licenses/whodis-gui/Go-Licenses"
           test -x "$RUNNER_TEMP/whodis-gui-install/bin/whodis-gui"
           test -x "$RUNNER_TEMP/whodis-gui-install/libexec/whodis/whodis-gui-engine"

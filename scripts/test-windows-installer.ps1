@@ -16,10 +16,10 @@ if (!$Makensis -and !$LegacySetupExe) { $Makensis = (Get-Command makensis.exe).S
 $files = @(Get-ChildItem -LiteralPath $StageDir -File -Recurse -Force | ForEach-Object {
     $_.FullName.Substring($StageDir.Length).TrimStart('\')
 })
-foreach ($required in 'whodis-gui.exe', 'whodis-gui-engine.exe') {
+foreach ($required in 'whodis-gui.exe', 'whodis-gui-engine.exe', 'THIRD_PARTY_NOTICES.md',
+    'Unicode-3.0.txt', 'Go-Licenses\MODULES.txt') {
     if ($files -notcontains $required) { throw "Missing $required in $StageDir" }
 }
-if (!(Test-Path -LiteralPath "$StageDir/platforms" -PathType Container)) { throw 'Missing staged platforms directory' }
 $dirs = @(Get-ChildItem -LiteralPath $StageDir -Directory -Recurse -Force | ForEach-Object {
     $_.FullName.Substring($StageDir.Length).TrimStart('\')
 })
@@ -204,7 +204,7 @@ try {
     }
 
     $shared = Join-Path $work 'fresh shared directory'
-    $names = @('unrelated.txt', 'unrelated folder\notes.txt', 'platforms\unrelated.txt', 'bin\whodis.exe')
+    $names = @('unrelated.txt', 'unrelated folder\notes.txt', 'Go-Licenses\unrelated.txt', 'bin\whodis.exe')
     $unrelated = Add-UnrelatedFiles $shared $names
     Test-NewSetup $shared $unrelated
     Test-Uninstall $shared $unrelated -PreserveSetting

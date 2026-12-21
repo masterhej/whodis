@@ -1,131 +1,101 @@
 #include "CompareDialog.h"
 
-#include "AdaptiveItemView.h"
-#include "ResultWidget.h"
+#include "DataGridView.h"
+#include "ReportFormat.h"
+#include "WorkbenchControls.h"
 
-#include <QComboBox>
-#include <QHBoxLayout>
-#include <QTableWidget>
-#include <QVBoxLayout>
+using namespace nuski::ui;
 
 namespace {
-QString fields(const QJsonObject &object, const QStringList &keys)
+std::string itemLabel(const JsonUtil::Object& item, std::size_t number)
 {
-    QJsonObject selected;
-    for (const auto &key : keys)
-        selected.insert(key, object.value(key));
-    return ReportView::details(selected);
+    const auto* report = JsonUtil::getObject(item, "report");
+    const auto* subject = report ? JsonUtil::getObject(*report, "subject") : nullptr;
+    auto target = JsonUtil::getStringOr(item, "input");
+    if (subject)
+        target = JsonUtil::getStringOr(*subject, "canonical", target);
+    return std::to_string(number) + " · " + target + "   "
+        + (report ? JsonUtil::getStringOr(*report, "operation") : "");
 }
 
-QString sorted(QStringList values)
+DataGridView::Row comparisonRow(const ReportView::CompareSection& section)
 {
-    values.removeDuplicates();
-    values.sort();
-    return values.join('\n');
-}
-
-QString nameserver(QString name)
-{
-    name = name.trimmed().toLower();
-    if (name.endsWith('.'))
-        name.chop(1);
-    return name;
-}
-
-QStringList summarize(const QJsonObject &report)
-{
-    using namespace ReportView;
-    const auto object = report["registration"].toObject()["object"].toObject();
-    const auto dns = reportDNS(report);
-    const auto diagnosis = report["diagnosis"].toObject();
-    const auto investigation = report["investigation"].toObject();
-    QStringList expiration, nameservers, records, stack, checks, tls;
-    for (const auto &value : object["events"].toArray()) {
-        const auto event = value.toObject();
-        if (event["action"].toString().contains("expir", Qt::CaseInsensitive))
-            expiration << event["date"].toString();
-    }
-    for (const auto &value : object["nameservers"].toArray())
-        nameservers << nameserver(value.toString());
-    for (const auto &value : operationRecords(dns)) {
-        const auto record = value.toObject();
-        auto data = record["value"].toString();
-        if (record["type"] == "NS") {
-            data = nameserver(data);
-            nameservers << data;
+    DataGridView::Row row{{{section.label}, {section.left}, {section.right}}};
+    if (section.different) {
+        row.cells.front().bold = true;
+        for (auto& cell : row.cells) {
+            cell.background = nuski::Color{235, 166, 30, 85};
+            cell.tooltip = "Different";
         }
-        records << record["name"].toString() + " " + record["type"].toString() + " " + data;
     }
-    for (const auto &value : diagnosis["tls"].toArray())
-        tls << fields(value.toObject(), {"server_name", "version", "issuer", "subject", "not_after", "verified", "error", "dns_names"});
-    for (const auto &value : investigation["components"].toArray())
-        stack << fields(value.toObject(), {"name", "version", "role"});
-    for (const auto &value : investigation["networks"].toArray())
-        stack << fields(value.toObject(), {"address", "provider", "cloud_provider", "cloud_service", "cloud_region",
-                                          "cloud_prefix", "origin_asn", "rpki_status"});
-    for (const auto &value : findings(report))
-        checks << fields(value.toObject(), {"id", "severity", "title", "summary"});
-    auto hygiene = dns["dnssec_hygiene"].toObject();
-    hygiene.remove("findings");
-    return {fields(object, {"registrar", "registrar_iana_id", "registry", "name", "handle", "status"}),
-            sorted(expiration), (fields(object, {"dnssec", "secure_dns"}) + "\n" + details(hygiene)).trimmed(),
-            sorted(nameservers), sorted(records), sorted(tls),
-            fields(diagnosis, {"spf", "dmarc", "policies", "null_mx", "tlsa", "mta_sts"}), sorted(stack), sorted(checks)};
+    return row;
 }
 }
 
-CompareDialog::CompareDialog(const QList<QJsonObject> &items, int selected, QWidget *parent)
-    : QDialog(parent), m_left(new QComboBox(this)), m_right(new QComboBox(this)), m_table(new QTableWidget(this))
+CompareDialog& CompareDialog::open(OverlayStack& stack, UiContext& ctx,
+                                   std::vector<JsonUtil::Object> items, std::size_t selected)
 {
-    setWindowTitle(tr("Compare Tabs Side by Side"));
-    resize(1000, 660);
-    auto *layout = new QVBoxLayout(this);
-    auto *selectors = new QHBoxLayout;
-    selectors->addWidget(m_left, 1);
-    selectors->addWidget(m_right, 1);
-    layout->addLayout(selectors);
-    layout->addWidget(m_table, 1);
-    m_table->setObjectName("sideBySideTable");
-    m_table->setColumnCount(3);
-    m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    AdaptiveItemView::configure(m_table, "compare/layout", {2, 5, 5});
-    for (const auto &item : items) {
-        const auto report = item["report"].toObject();
-        const auto target = report["subject"].toObject()["canonical"].toString(item["input"].toString());
-        const auto label = tr("%1 · %2   %3").arg(m_summaries.size() + 1).arg(target, report["operation"].toString());
-        m_left->addItem(label);
-        m_right->addItem(label);
-        m_summaries.append(summarize(report));
-    }
-    m_left->setCurrentIndex(selected);
-    m_right->setCurrentIndex(selected == 0 ? 1 : 0);
-    connect(m_left, &QComboBox::currentIndexChanged, this, &CompareDialog::refresh);
-    connect(m_right, &QComboBox::currentIndexChanged, this, &CompareDialog::refresh);
+    auto dialog = std::unique_ptr<CompareDialog>(new CompareDialog(std::move(items), selected));
+    auto& comparison = *dialog;
+    comparison.close_ = comparison.finished.connect([&comparison, &stack, &ctx](bool) {
+        if (stack.top() == &comparison)
+            stack.close(ctx);
+    });
+    stack.push(std::move(dialog), ctx);
+    return comparison;
+}
+
+void CompareDialog::onDismiss(UiContext& ctx)
+{
+    close_.disconnect();
+    ModalDialog::onDismiss(ctx);
+}
+
+CompareDialog::CompareDialog(std::vector<JsonUtil::Object> items, std::size_t selected)
+    : ModalDialog("Compare Tabs Side by Side"), items_(std::move(items))
+{
+    semanticId = "compareDialog";
+    accessibleName = "Compare Tabs Side by Side";
+    preferred = {1000, 660};
+    body.flexGrow = 1;
+    auto& selectors = body.emplace<GridBox>(std::vector{GridTrack::fr(), GridTrack::fr()}, 10);
+    selectors.flexShrink = 0;
+    left_ = &selectors.emplace<DynamicComboBox>();
+    right_ = &selectors.emplace<DynamicComboBox>();
+    left_->semanticId = "compareLeft";
+    left_->accessibleName = "Left tab";
+    right_->semanticId = "compareRight";
+    right_->accessibleName = "Right tab";
+    std::vector<std::string> labels;
+    for (const auto& item : items_)
+        labels.push_back(itemLabel(item, labels.size() + 1));
+    left_->setOptions(labels, {}, selected);
+    right_->setOptions(std::move(labels), {}, selected == 0 ? 1 : 0);
+
+    table_ = &body.emplace<DataGridView>();
+    table_->semanticId = "sideBySideTable";
+    table_->accessibleName = "Tab comparison";
+    table_->flexGrow = 1;
     refresh();
+    table_->configurePersistence("compare/layout", {2, 5, 5});
+
+    const auto weak = nuski::WeakRef(*this);
+    for (auto* selector : {left_, right_})
+        keep(selector->changed.connect(weak, [](CompareDialog& self, std::size_t) { self.refresh(); }));
+    auto& close = buttonBar.emplace<Button>("Close", ButtonVariant::Primary);
+    close.semanticId = "compareClose";
+    keep(close.clicked.connect(weak, &CompareDialog::accept));
 }
 
 void CompareDialog::refresh()
 {
-    if (m_left->currentIndex() < 0 || m_right->currentIndex() < 0)
-        return;
-    const QStringList labels{tr("Registration"), tr("Expiration"), tr("DNSSEC"), tr("Nameservers"),
-                             tr("DNS Records"), tr("TLS"), tr("Mail Auth"), tr("Stack / Cloud"), tr("Findings")};
-    m_table->setHorizontalHeaderLabels({tr("Section"), m_left->currentText(), m_right->currentText()});
-    m_table->setRowCount(labels.size());
-    for (int row = 0; row < labels.size(); ++row) {
-        const QStringList values{labels.at(row), m_summaries.at(m_left->currentIndex()).at(row),
-                                 m_summaries.at(m_right->currentIndex()).at(row)};
-        for (int col = 0; col < values.size(); ++col) {
-            auto *item = new QTableWidgetItem(values.at(col).isEmpty() ? "—" : values.at(col));
-            if (values[1] != values[2]) {
-                item->setBackground(QColor(235, 166, 30, 85));
-                auto font = item->font();
-                font.setBold(col == 0);
-                item->setFont(font);
-                item->setToolTip(tr("Different"));
-            }
-            m_table->setItem(row, col, item);
-        }
+    table_->setColumns({{"Section", 2}, {left_->currentText(), 5}, {right_->currentText(), 5}});
+    std::vector<DataGridView::Row> rows;
+    if (items_.size() >= 2) {
+        const auto& left = items_[left_->currentIndex()];
+        const auto& right = items_[right_->currentIndex()];
+        for (const auto& section : ReportView::compareSections(left, right))
+            rows.push_back(comparisonRow(section));
     }
-    AdaptiveItemView::refresh(m_table);
+    table_->setRows(std::move(rows));
 }

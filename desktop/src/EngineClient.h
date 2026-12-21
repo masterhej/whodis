@@ -1,66 +1,74 @@
 #pragma once
 
-#include <QElapsedTimer>
-#include <QHash>
-#include <QJsonArray>
-#include <QJsonObject>
-#include <QObject>
-#include <QProcess>
-#include <QStringList>
-#include <QTimer>
-#include <QVector>
+#include "JsonUtil.h"
 
-class EngineClient final : public QObject
-{
-    Q_OBJECT
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include <nuski/core/event_loop.h>
+#include <nuski/core/signal.h>
+
+class ChildProcess;
+
+class EngineClient final : public nuski::WeakAnchor {
 public:
-    explicit EngineClient(QObject *parent = nullptr);
-    ~EngineClient() override;
+    explicit EngineClient(nuski::EventLoop& loop);
+    ~EngineClient();
 
     void start();
-    bool isReady() const;
-    int protocolVersion() const;
-    QString request(const QString &method, const QJsonObject &params = {});
-    QString requestDataStatus();
-    QString requestDataRefresh(const QStringList &providers, const QJsonObject &networkPolicy);
-    QString requestDataImport(const QString &path, const QString &provider);
-    QString requestSnapshotList();
-    QString requestSnapshotSave(const QString &token, const QString &label);
-    QString requestSnapshotShow(const QString &reference);
-    QString requestSnapshotRemove(const QString &reference);
-    QString requestDiff(const QJsonObject &params);
-    QString requestCheck(const QJsonObject &params);
-    void cancel(const QString &requestId);
+    bool isReady() const { return protocolVersion_ != 0; }
+    int protocolVersion() const { return protocolVersion_; }
+    void setHandshakeTimeoutMsForTesting(int ms) { handshakeTimeoutMs_ = ms; }
+    void setEnginePathForTesting(const std::filesystem::path& path) { testEnginePath_ = path; }
 
-signals:
-    void engineReady(const QString &version, int protocolVersion, const QJsonArray &investigationLinkProviders);
-    void engineUnavailable(const QString &message);
-    void responseReceived(const QString &requestId, const QString &method, const QJsonValue &result);
-    void requestFailed(const QString &requestId, const QString &method, const QString &message);
-    void progressReceived(const QJsonObject &progress);
-    void itemReceived(const QJsonObject &notification);
+    std::string request(const std::string& method, const JsonUtil::Object& params = {});
+    std::string requestDataStatus();
+    std::string requestDataRefresh(const std::vector<std::string>& providers,
+                                   const JsonUtil::Object& networkPolicy);
+    std::string requestDataImport(const std::string& path, const std::string& provider);
+    std::string requestSnapshotList();
+    std::string requestSnapshotSave(const std::string& token, const std::string& label);
+    std::string requestSnapshotShow(const std::string& reference);
+    std::string requestSnapshotRemove(const std::string& reference);
+    std::string requestDiff(const JsonUtil::Object& params);
+    std::string requestCheck(const JsonUtil::Object& params);
+    void cancel(const std::string& requestId);
 
-private slots:
-    void readOutput();
-    void readError();
-    void processFinished(int exitCode, QProcess::ExitStatus status);
+    nuski::Signal<const std::string&, int, const JsonUtil::Array&> engineReady;
+    nuski::Signal<const std::string&> engineUnavailable;
+    nuski::Signal<const std::string&, const std::string&, const JsonUtil::Value&> responseReceived;
+    nuski::Signal<const std::string&, const std::string&, const std::string&> requestFailed;
+    nuski::Signal<const JsonUtil::Object&> progressReceived;
+    nuski::Signal<const JsonUtil::Object&> itemReceived;
 
 private:
-    QString locateEngine() const;
-    bool recordAutomaticRestart();
+    void connectChild();
+    void cancelHandshake();
+    void readOutput(std::string_view chunk);
+    void processLine(std::string_view line);
+    void processResponse(const JsonUtil::Object& message);
+    void processHello(const std::string& id, const JsonUtil::Object& result);
+    void processFinished(int exitCode, bool crashed);
     void pruneRestartHistory();
-    void processLine(const QByteArray &line);
-    void stopEngine(const QString &message);
+    void stopEngine(std::string message, bool restart = false);
 
-    QProcess m_process;
-    QTimer m_helloTimer;
-    QByteArray m_outputBuffer;
-    QHash<QString, QString> m_methods;
-    QElapsedTimer m_restartClock;
-    QVector<qint64> m_restartTimestampsMs;
-    quint64 m_nextId = 0;
-    int m_protocolVersion = 0;
-    bool m_ready = false;
-    bool m_stopping = false;
+    nuski::EventLoop& loop_;
+    std::unique_ptr<ChildProcess> child_;
+    std::vector<nuski::ScopedConnection> connections_;
+    nuski::EventLoop::TimerId helloTimer_ = 0;
+    int handshakeTimeoutMs_ = 15000;
+    std::optional<std::filesystem::path> testEnginePath_;
+    std::string output_;
+    std::map<std::string, std::string> methods_;
+    std::deque<nuski::Clock::Time> restarts_;
+    std::uint64_t generation_ = 0;
+    std::uint64_t nextId_ = 0;
+    int protocolVersion_ = 0;
 };

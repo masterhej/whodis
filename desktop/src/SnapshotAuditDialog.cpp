@@ -1,385 +1,589 @@
 #include "SnapshotAuditDialog.h"
 
-#include "AdaptiveItemView.h"
 #include "EngineClient.h"
 #include "ResultWidget.h"
 
-#include <QCheckBox>
-#include <QComboBox>
-#include <QFileDialog>
-#include <QFormLayout>
-#include <QHBoxLayout>
-#include <QLabel>
-#include <QLineEdit>
-#include <QMessageBox>
-#include <QPlainTextEdit>
-#include <QPointer>
-#include <QPushButton>
-#include <QSaveFile>
-#include <QTableWidget>
-#include <QTabWidget>
-#include <QVBoxLayout>
+#include <fstream>
+
+#include <nuski/core/fs.h>
+
+using namespace JsonUtil;
+using namespace nuski::ui;
 
 namespace {
-QComboBox *selector(QWidget *parent, const QString &name)
+constexpr auto title = "Snapshots, Diff and Policy Check";
+constexpr std::size_t policyLimit = 2 << 20;
+constexpr auto policyError = "Cannot read policy. The file must be at most 2 MiB.";
+
+const Object& object(const Value& value)
 {
-    auto *box = new QComboBox(parent);
-    box->setObjectName(name);
-    box->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    return box;
+    static const Object empty;
+    const auto* result = asObject(value);
+    return result ? *result : empty;
 }
 
-QTableWidget *table(QWidget *page, const QString &name, const QStringList &headers, const QList<int> &weights)
+const Array& array(const Object& parent, std::string_view key)
 {
-    auto *view = new QTableWidget(0, headers.size(), page);
-    view->setObjectName(name);
-    view->setHorizontalHeaderLabels(headers);
-    view->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    view->setAlternatingRowColors(true);
-    AdaptiveItemView::configure(view, "audit/" + name, weights);
-    return view;
+    static const Array empty;
+    const auto* result = getArray(parent, key);
+    return result ? *result : empty;
 }
 
-void appendRow(QTableWidget *view, const QStringList &cells)
+std::string details(const Object& parent, std::string_view key)
 {
-    const int row = view->rowCount();
-    view->insertRow(row);
-    for (int i = 0; i < cells.size(); ++i)
-        view->setItem(row, i, new QTableWidgetItem(cells.at(i)));
-}
+    const auto* field = JsonUtil::find(parent, key);
+    return field ? ReportView::details(*field) : "";
 }
 
-SnapshotAuditDialog::SnapshotAuditDialog(EngineClient *engine, const QString &token, QWidget *parent)
-    : QDialog(parent), m_engine(engine), m_token(token), m_tabs(new QTabWidget(this)), m_status(new QLabel(this))
+std::string canonical(const Object& report)
 {
-    setWindowTitle(tr("Snapshots, Diff and Policy Check"));
-    resize(980, 690);
-    auto *layout = new QVBoxLayout(this);
-    layout->addWidget(m_tabs, 1);
-    m_status->setTextFormat(Qt::PlainText);
-    m_status->setWordWrap(true);
-    layout->addWidget(m_status);
+    const auto* subject = getObject(report, "subject");
+    return subject ? getStringOr(*subject, "canonical") : "";
+}
+
+std::filesystem::path nativePath(const std::string& path)
+{
+    return std::filesystem::path(std::u8string(path.begin(), path.end()));
+}
+
+FlexBox& row(Widget& page)
+{
+    auto& line = page.emplace<FlexBox>(Direction::Row, 8);
+    line.flexShrink = 0;
+    return line;
+}
+
+DynamicComboBox* selector(Widget& parent, std::string id, std::string name)
+{
+    auto& combo = parent.emplace<DynamicComboBox>();
+    combo.semanticId = id;
+    combo.accessibleName = std::move(name);
+    combo.allowElide = true;
+    return &combo;
+}
+
+DynamicComboBox* field(Widget& page, std::string id, std::string name)
+{
+    auto& line = row(page);
+    line.emplace<Label>(name).preferred.width = 80;
+    auto* combo = selector(line, std::move(id), std::move(name));
+    combo->flexGrow = 1;
+    return combo;
+}
+
+DataGridView* table(Widget& page, std::string id, std::string name,
+                    std::vector<DataGridView::ColumnConfig> columns)
+{
+    std::vector<int> weights;
+    for (const auto& column : columns)
+        weights.push_back(column.weight);
+    auto& view = page.emplace<DataGridView>(std::move(columns));
+    view.semanticId = id;
+    view.accessibleName = std::move(name);
+    view.configurePersistence("audit/" + id, std::move(weights));
+    view.flexGrow = 1;
+    return &view;
+}
+
+class RemovePrompt final : public ConfirmDialog {
+public:
+    RemovePrompt(OverlayStack& stack, UiContext& ctx, const std::string& reference)
+        : ConfirmDialog("Remove snapshot", "Permanently remove snapshot " + reference + "?", "Remove")
+    {
+        semanticId = "removeSnapshotPrompt";
+        close_ = finished.connect([this, &stack, &ctx](bool) {
+            if (stack.top() == this)
+                stack.close(ctx);
+        });
+    }
+
+    void onDismiss(UiContext& ctx) override
+    {
+        close_.disconnect();
+        ConfirmDialog::onDismiss(ctx);
+    }
+
+    bool onKey(const KeyEvent& event, UiContext& ctx) override
+    {
+        if (event.pressed && event.key == Key::Return) {
+            reject();
+            return true;
+        }
+        return ConfirmDialog::onKey(event, ctx);
+    }
+
+private:
+    nuski::ScopedConnection close_;
+};
+} // namespace
+
+SnapshotAuditDialog& SnapshotAuditDialog::open(OverlayStack& stack, UiContext& ctx,
+                                             EngineClient* engine, std::string token, PivotCallback onPivot)
+{
+    auto dialog = std::unique_ptr<SnapshotAuditDialog>(
+        new SnapshotAuditDialog(stack, ctx, engine, std::move(token), std::move(onPivot)));
+    auto& audit = *dialog;
+    stack.push(std::move(dialog), ctx);
+    audit.refresh();
+    return audit;
+}
+
+SnapshotAuditDialog::SnapshotAuditDialog(OverlayStack& stack, UiContext& ctx, EngineClient* engine,
+                                         std::string token, PivotCallback onPivot)
+    : ModalDialog(title), stack_(stack), ctx_(ctx), token_(std::move(token)), onPivot_(std::move(onPivot))
+    , tabs_(body.emplace<ClosableTabBar>()), pages_(body.emplace<StackBox>()), status_(body.emplace<Label>())
+{
+    semanticId = "snapshotAuditDialog";
+    accessibleName = title;
+    preferred = {980, 690};
+    body.flexGrow = pages_.flexGrow = 1;
+    tabs_.semanticId = "auditTabs";
+    tabs_.accessibleName = "Snapshot tools";
+    pages_.semanticId = "auditPages";
+    status_.semanticId = "auditStatus";
+    status_.wordWrap = true;
+    status_.flexShrink = 0;
+    for (const auto* name : {"Snapshots", "Diff", "Policy Check"})
+        tabs_.addTab(name, {}, false);
     buildSnapshots();
     buildDiff();
     buildCheck();
-    connect(engine, &EngineClient::responseReceived, this, &SnapshotAuditDialog::complete);
-    connect(engine, &EngineClient::requestFailed, this, [this](const QString &id, const QString &, const QString &message) {
-        if (id == m_request) {
-            m_request.clear();
-            m_tabs->setEnabled(true);
-            m_status->setText(message);
-        }
+
+    auto& close = buttonBar.emplace<Button>("Close", ButtonVariant::Primary);
+    close.semanticId = "auditClose";
+    const auto weak = nuski::WeakRef(*this);
+    keep(tabs_.changed.connect(weak, [](SnapshotAuditDialog& self, std::size_t index) {
+        self.pages_.active = index;
+    }));
+    keep(close.clicked.connect(weak, &SnapshotAuditDialog::reject));
+    close_ = finished.connect([this](bool) {
+        cancelPending();
+        if (stack_.top() == this)
+            stack_.close(ctx_);
     });
-    connect(this, &QDialog::finished, this, [this] {
-        if (!m_request.isEmpty() && m_tabs->currentIndex() == 1 && m_live->isChecked())
-            m_engine->cancel(m_request);
-    });
-    refresh();
+    if (engine) {
+        engine_ = nuski::WeakRef(*engine);
+        keep(engine->responseReceived.connect(weak, &SnapshotAuditDialog::complete));
+        keep(engine->requestFailed.connect(weak, [](SnapshotAuditDialog& self, const std::string& id,
+                                                    const std::string&, const std::string& message) {
+            self.finishRequest(id, message);
+        }));
+    }
+}
+
+void SnapshotAuditDialog::onDismiss(UiContext& ctx)
+{
+    close_.disconnect();
+    cancelPending();
+    ModalDialog::onDismiss(ctx);
+}
+
+void SnapshotAuditDialog::cancelPending()
+{
+    if (pendingLiveDiff_ && !requestId_.empty())
+        engine_.invoke([&](EngineClient& engine) { engine.cancel(requestId_); });
+    requestId_.clear();
+    pendingLiveDiff_ = false;
+}
+
+void SnapshotAuditDialog::paintChildren(Painter& painter, UiContext& ctx)
+{
+    const auto saved = ctx.theme;
+    ctx.theme.textMuted = nuski::ensureContrast(saved.textMuted, saved.surfaceSunken, 5.5);
+    ctx.theme.textDisabled = nuski::ensureContrast(saved.textDisabled, saved.surfaceSunken, 5.5);
+    ModalDialog::paintChildren(painter, ctx);
+    ctx.theme = saved;
+}
+
+Button& SnapshotAuditDialog::action(Widget& parent, std::string id, std::string caption,
+                                    void (SnapshotAuditDialog::*run)())
+{
+    auto& button = parent.emplace<Button>(std::move(caption));
+    button.semanticId = id;
+    button.flexShrink = 0;
+    keep(button.clicked.connect(nuski::WeakRef(*this), [run](SnapshotAuditDialog& self) {
+        if (self.requestId_.empty() && self.stack_.top() == &self)
+            (self.*run)();
+    }));
+    return button;
 }
 
 void SnapshotAuditDialog::buildSnapshots()
 {
-    auto *page = new QWidget(m_tabs);
-    m_tabs->addTab(page, tr("Snapshots"));
-    auto *layout = new QVBoxLayout(page);
-    auto *actions = new QHBoxLayout;
-    m_label = new QLineEdit(page);
-    m_label->setPlaceholderText(tr("Optional snapshot label"));
-    actions->addWidget(m_label, 1);
-    const auto button = [this, page](QHBoxLayout *row, const QString &name, void (SnapshotAuditDialog::*slot)()) {
-        auto *action = new QPushButton(name, page);
-        row->addWidget(action);
-        connect(action, &QPushButton::clicked, this, slot);
-        return action;
-    };
-    button(actions, tr("Save Active Result"), &SnapshotAuditDialog::saveSnapshot)->setEnabled(!m_token.isEmpty());
-    button(actions, tr("Import…"), &SnapshotAuditDialog::importSnapshot);
-    button(actions, tr("Refresh"), &SnapshotAuditDialog::refresh);
-    layout->addLayout(actions);
-    actions = new QHBoxLayout;
-    m_snapshot = selector(page, "snapshotSelector");
-    actions->addWidget(m_snapshot, 1);
-    layout->addLayout(actions);
-    m_reports = selector(page, "snapshotReport");
-    layout->addWidget(m_reports);
-    m_reports->hide();
-    m_result = new ResultWidget(page);
-    layout->addWidget(m_result, 1);
-    connect(m_result, &ResultWidget::pivotRequested, this, &SnapshotAuditDialog::pivotRequested);
-    connect(m_result, &ResultWidget::investigateRequested, this, [this](const QString &target) {
-        emit pivotRequested(target, "investigate");
-    });
-    connect(m_snapshot, &QComboBox::currentIndexChanged, this, [this] {
-        m_reports->clear();
-        m_reports->hide();
-        m_result->clearResult();
-    });
-    connect(m_reports, &QComboBox::currentIndexChanged, this, [this](int index) {
-        if (index >= 0)
-            m_result->setReportItem({{"input", m_reports->currentText()}, {"report", m_reports->currentData().toJsonObject()}});
-    });
-    for (auto *action : {button(actions, tr("Show"), &SnapshotAuditDialog::showSnapshot),
-                         button(actions, tr("Export…"), &SnapshotAuditDialog::exportSnapshot),
-                         button(actions, tr("Remove…"), &SnapshotAuditDialog::removeSnapshot)}) {
-        action->setEnabled(false);
-        connect(m_snapshot, &QComboBox::currentIndexChanged, action, [action](int index) {
-            action->setEnabled(index >= 0);
-        });
-    }
+    auto& page = pages_.emplace<FlexBox>(Direction::Column, 8);
+    auto& actions = row(page);
+    label_ = &actions.emplace<LineEdit>();
+    label_->semanticId = "snapshotLabel";
+    label_->accessibleName = label_->placeholder = "Optional snapshot label";
+    label_->flexGrow = 1;
+    auto& save = action(actions, "saveSnapshot", "Save Active Result", &SnapshotAuditDialog::saveSnapshot);
+    save.states.enabled = !token_.empty();
+    action(actions, "importSnapshot", "Import…", &SnapshotAuditDialog::importSnapshot);
+    action(actions, "refreshSnapshots", "Refresh", &SnapshotAuditDialog::refresh);
+
+    auto& selection = row(page);
+    snapshot_ = selector(selection, "snapshotSelector", "Saved snapshot");
+    snapshot_->flexGrow = 1;
+    show_ = &action(selection, "showSnapshot", "Show", &SnapshotAuditDialog::showSnapshot);
+    export_ = &action(selection, "exportSnapshot", "Export…", &SnapshotAuditDialog::exportSnapshot);
+    remove_ = &action(selection, "removeSnapshot", "Remove…", &SnapshotAuditDialog::removeSnapshot);
+    report_ = selector(page, "snapshotReport", "Snapshot report");
+    report_->flexShrink = 0;
+    result_ = &page.emplace<ResultWidget>();
+    result_->semanticId = "snapshotResult";
+    result_->flexGrow = 1;
+    snapshotChanged();
+
+    const auto weak = nuski::WeakRef(*this);
+    keep(label_->escapePressed.connect(weak, &SnapshotAuditDialog::reject));
+    keep(snapshot_->changed.connect(weak, [](SnapshotAuditDialog& self, std::size_t) { self.snapshotChanged(); }));
+    keep(report_->changed.connect(weak, [](SnapshotAuditDialog& self, std::size_t) { self.showReport(); }));
+    keep(result_->pivotRequested.connect(weak, &SnapshotAuditDialog::pivot));
+    keep(result_->investigateRequested.connect(weak, [](SnapshotAuditDialog& self, const std::string& target) {
+        self.pivot(target, "investigate");
+    }));
+}
+
+void SnapshotAuditDialog::pivot(std::string target, std::string operation)
+{
+    auto callback = onPivot_;
+    const auto weak = nuski::WeakRef(*this);
+    pivotRequested.emit(target, operation);
+    weak.invoke([](SnapshotAuditDialog& self) { self.accept(); });
+    if (callback)
+        callback(target, operation);
 }
 
 void SnapshotAuditDialog::buildDiff()
 {
-    auto *page = new QWidget(m_tabs);
-    m_tabs->addTab(page, tr("Diff"));
-    auto *layout = new QVBoxLayout(page);
-    auto *form = new QFormLayout;
-    m_before = selector(page, "diffBefore");
-    m_after = selector(page, "diffAfter");
-    form->addRow(tr("Before"), m_before);
-    form->addRow(tr("After"), m_after);
-    layout->addLayout(form);
-    m_live = new QCheckBox(tr("Compare with a live replay of the first snapshot"), page);
-    m_live->setObjectName("diffLive");
-    m_allow = new QCheckBox(tr("Allow custom endpoints from this snapshot"), page);
-    m_allow->setObjectName("allowCustomEndpoints");
-    m_allow->setEnabled(false);
-    layout->addWidget(m_live);
-    layout->addWidget(m_allow);
-    connect(m_live, &QCheckBox::toggled, m_after, &QWidget::setDisabled);
-    connect(m_live, &QCheckBox::toggled, m_allow, &QWidget::setEnabled);
-    connect(m_live, &QCheckBox::toggled, this, [this] { m_allow->setChecked(false); });
-    connect(m_before, &QComboBox::currentIndexChanged, this, [this] { m_allow->setChecked(false); });
-    auto *run = new QPushButton(tr("Run Diff"), page);
-    connect(run, &QPushButton::clicked, this, &SnapshotAuditDialog::runDiff);
-    layout->addWidget(run);
-    m_diff = table(page, "diffTable", {tr("Path"), tr("Change"), tr("Before"), tr("After")}, {4, 2, 5, 5});
-    layout->addWidget(m_diff, 1);
+    auto& page = pages_.emplace<FlexBox>(Direction::Column, 8);
+    before_ = field(page, "diffBefore", "Before");
+    after_ = field(page, "diffAfter", "After");
+    live_ = &page.emplace<CheckBox>("Compare with a live replay of the first snapshot");
+    live_->semanticId = "diffLive";
+    allow_ = &page.emplace<CheckBox>("Allow custom endpoints from this snapshot");
+    allow_->semanticId = "allowCustomEndpoints";
+    allow_->states.enabled = false;
+    const auto weak = nuski::WeakRef(*this);
+    keep(live_->toggled.connect(weak, [](SnapshotAuditDialog& self, bool live) {
+        self.after_->states.enabled = !live;
+        self.allow_->states.enabled = live;
+        self.allow_->setChecked(false);
+    }));
+    keep(before_->changed.connect(weak, [](SnapshotAuditDialog& self, std::size_t) {
+        self.allow_->setChecked(false);
+    }));
+    action(page, "runDiff", "Run Diff", &SnapshotAuditDialog::runDiff);
+    diff_ = table(page, "diffTable", "Snapshot changes", {
+        {"Path", 4}, {"Change", 2}, {"Before", 5}, {"After", 5}});
 }
 
 void SnapshotAuditDialog::buildCheck()
 {
-    auto *page = new QWidget(m_tabs);
-    m_tabs->addTab(page, tr("Policy Check"));
-    auto *layout = new QVBoxLayout(page);
-    auto *form = new QFormLayout;
-    m_source = selector(page, "checkSource");
-    m_against = selector(page, "checkAgainst");
-    m_scrutiny = selector(page, "scrutiny");
-    m_scrutiny->addItems({"basic", "standard", "strict"});
-    m_scrutiny->setCurrentIndex(1);
-    form->addRow(tr("Check"), m_source);
-    form->addRow(tr("Baseline"), m_against);
-    form->addRow(tr("Scrutiny"), m_scrutiny);
-    layout->addLayout(form);
-    m_policy = new QPlainTextEdit(page);
-    m_policy->setObjectName("policyYaml");
-    m_policy->setPlaceholderText(tr("Optional policy YAML"));
-    layout->addWidget(m_policy, 1);
-    auto *buttons = new QHBoxLayout;
-    auto *load = new QPushButton(tr("Load YAML…"), page);
-    auto *run = new QPushButton(tr("Run Check"), page);
-    connect(load, &QPushButton::clicked, this, &SnapshotAuditDialog::loadPolicy);
-    connect(run, &QPushButton::clicked, this, &SnapshotAuditDialog::runCheck);
-    buttons->addWidget(load);
-    buttons->addWidget(run);
-    layout->addLayout(buttons);
-    m_checks = table(page, "policyTable", {tr("Rule"), tr("Subject"), tr("Status"), tr("Severity"),
-                    tr("Message"), tr("Evidence")}, {3, 3, 2, 2, 5, 4});
-    layout->addWidget(m_checks, 3);
+    auto& page = pages_.emplace<FlexBox>(Direction::Column, 8);
+    source_ = field(page, "checkSource", "Check");
+    against_ = field(page, "checkAgainst", "Baseline");
+    scrutiny_ = field(page, "scrutiny", "Scrutiny");
+    scrutiny_->setOptions({"basic", "standard", "strict"}, {}, 1);
+    policy_ = &page.emplace<TextEdit>();
+    policy_->semanticId = "policyYaml";
+    policy_->monospace = true;
+    policy_->wordWrap = true;
+    policy_->accessibleName = policy_->placeholder = "Optional policy YAML";
+    policy_->flexGrow = 1;
+    keep(policy_->escapePressed.connect(nuski::WeakRef(*this), &SnapshotAuditDialog::reject));
+    auto& buttons = row(page);
+    action(buttons, "loadPolicy", "Load YAML…", &SnapshotAuditDialog::loadPolicy).flexGrow = 1;
+    action(buttons, "runCheck", "Run Check", &SnapshotAuditDialog::runCheck).flexGrow = 1;
+    checks_ = table(page, "policyTable", "Policy results", {
+        {"Rule", 3}, {"Subject", 3}, {"Status", 2}, {"Severity", 2}, {"Message", 5}, {"Evidence", 4}});
+    checks_->flexGrow = 3;
 }
 
-void SnapshotAuditDialog::begin(const QString &id)
+void SnapshotAuditDialog::begin(const std::function<std::string(EngineClient&)>& send, bool live)
 {
-    m_request = id;
-    m_tabs->setEnabled(false);
-    m_status->setText(tr("Working…"));
+    if (!requestId_.empty())
+        return;
+    if (!engine_.invoke([&](EngineClient& engine) { requestId_ = send(engine); })) {
+        status_.accessibleName = "Engine unavailable.";
+        return;
+    }
+    pendingLiveDiff_ = live;
+    tabs_.states.enabled = pages_.states.enabled = false;
+    status_.accessibleName = "Working…";
+}
+
+bool SnapshotAuditDialog::finishRequest(const std::string& id, const std::string& status)
+{
+    if (id.empty() || id != requestId_)
+        return false;
+    requestId_.clear();
+    pendingLiveDiff_ = false;
+    tabs_.states.enabled = pages_.states.enabled = true;
+    status_.accessibleName = status;
+    if (ctx_.window)
+        ctx_.window->requestFrame();
+    return true;
 }
 
 void SnapshotAuditDialog::refresh()
 {
-    begin(m_engine->requestSnapshotList());
+    begin(&EngineClient::requestSnapshotList);
 }
 
 void SnapshotAuditDialog::saveSnapshot()
 {
-    if (!m_token.isEmpty())
-        begin(m_engine->requestSnapshotSave(m_token, m_label->text().trimmed()));
+    if (!token_.empty())
+        begin([&](EngineClient& engine) { return engine.requestSnapshotSave(token_, trimAscii(label_->text())); });
 }
 
 void SnapshotAuditDialog::showSnapshot()
 {
-    if (m_snapshot->currentIndex() >= 0)
-        begin(m_engine->requestSnapshotShow(m_snapshot->currentData().toString()));
+    if (!snapshot_->currentData().empty())
+        begin([&](EngineClient& engine) { return engine.requestSnapshotShow(snapshot_->currentData()); });
 }
 
 void SnapshotAuditDialog::removeSnapshot()
 {
-    const auto reference = m_snapshot->currentData().toString();
-    if (reference.isEmpty())
+    const auto reference = snapshot_->currentData();
+    if (reference.empty())
         return;
-    const QPointer<SnapshotAuditDialog> guard(this);
-    const auto answer = QMessageBox::question(this, tr("Remove snapshot"),
-        tr("Permanently remove snapshot %1?").arg(reference), QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (guard && answer == QMessageBox::Yes)
-        begin(m_engine->requestSnapshotRemove(reference));
+    auto prompt = std::make_unique<RemovePrompt>(stack_, ctx_, reference);
+    prompt->keep(prompt->finished.connect(nuski::WeakRef(*this), [reference](SnapshotAuditDialog& self, bool ok) {
+        if (ok)
+            self.begin([&](EngineClient& engine) { return engine.requestSnapshotRemove(reference); });
+    }));
+    auto& buttons = prompt->buttonBar;
+    stack_.push(std::move(prompt), ctx_);
+    for (const auto& button : buttons.children()) {
+        if (button->accessibleName == "Cancel")
+            ctx_.focus(button.get());
+    }
+}
+
+std::string SnapshotAuditDialog::pickFile(std::string caption, nuski::window::FileFilter filter,
+                                          std::string defaultName)
+{
+    const auto weak = nuski::WeakRef(*this);
+    const bool save = !defaultName.empty();
+    const auto picker = save ? savePicker_ : openPicker_;
+    nuski::window::FileDialogOptions options;
+    options.title = std::move(caption);
+    options.filters.push_back(std::move(filter));
+    options.defaultName = std::move(defaultName);
+    std::string path;
+    if (picker) {
+        path = picker();
+    } else if (save) {
+        path = nuski::window::saveFileDialog(ctx_.window, options).value_or("");
+    } else {
+        const auto paths = nuski::window::openFileDialog(ctx_.window, options);
+        if (!paths.empty())
+            path = paths.front();
+    }
+    if (!weak.alive() || stack_.top() != this || !requestId_.empty())
+        return {};
+    return path;
 }
 
 void SnapshotAuditDialog::exportSnapshot()
 {
-    const auto reference = m_snapshot->currentData().toString();
-    if (reference.isEmpty())
+    const auto reference = snapshot_->currentData();
+    if (reference.empty())
         return;
-    const QPointer<SnapshotAuditDialog> guard(this);
-    const auto path = QFileDialog::getSaveFileName(this, tr("Export snapshot"), "snapshot.whodis.json", tr("JSON (*.json)"));
-    if (!guard || path.isEmpty())
+    const auto path = pickFile("Export snapshot", {"JSON", {"json"}}, "snapshot.whodis.json");
+    if (path.empty())
         return;
-    m_exportPath = path;
-    begin(m_engine->request("snapshot.export", {{"reference", reference}}));
+    exportPath_ = path;
+    begin([&](EngineClient& engine) { return engine.request("snapshot.export", {{"reference", reference}}); });
 }
 
 void SnapshotAuditDialog::importSnapshot()
 {
-    const QPointer<SnapshotAuditDialog> guard(this);
-    const auto label = m_label->text().trimmed();
-    const auto path = QFileDialog::getOpenFileName(this, tr("Import snapshot"), {}, tr("JSON (*.json)"));
-    if (guard && !path.isEmpty())
-        begin(m_engine->request("snapshot.import", {{"path", path}, {"label", label}}));
+    const auto label = trimAscii(label_->text());
+    const auto path = pickFile("Import snapshot", {"JSON", {"json"}});
+    if (path.empty())
+        return;
+    Object params{{"path", path}};
+    if (!label.empty())
+        params["label"] = label;
+    begin([&](EngineClient& engine) { return engine.request("snapshot.import", params); });
 }
 
 void SnapshotAuditDialog::runDiff()
 {
-    const bool live = m_live->isChecked();
-    if (m_before->currentIndex() < 0 || (!live && m_after->currentIndex() < 0)) {
-        m_status->setText(tr("Select snapshots first."));
+    const bool live = live_->states.checked;
+    if (before_->currentData().empty() || (!live && after_->currentData().empty())) {
+        status_.accessibleName = "Select snapshots first.";
         return;
     }
-    QJsonObject params{{"before", m_before->currentData().toString()}, {"live", live},
-                       {"allow_custom_endpoints", live && m_allow->isChecked()}};
+    Object params{{"before", before_->currentData()}, {"live", live},
+                  {"allow_custom_endpoints", live && allow_->states.checked}};
     if (!live)
-        params["after"] = m_after->currentData().toString();
-    m_diff->setRowCount(0);
-    begin(m_engine->requestDiff(params));
+        params["after"] = after_->currentData();
+    diff_->setRows({});
+    begin([&](EngineClient& engine) { return engine.requestDiff(params); }, live);
 }
 
 void SnapshotAuditDialog::loadPolicy()
 {
-    const QPointer<SnapshotAuditDialog> guard(this);
-    const auto path = QFileDialog::getOpenFileName(this, tr("Load policy"), {}, tr("YAML (*.yaml *.yml)"));
-    if (!guard || path.isEmpty())
+    const auto path = pickFile("Load policy", {"YAML", {"yaml", "yml"}});
+    if (path.empty())
         return;
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        m_status->setText(file.errorString());
+    std::ifstream file(nativePath(path), std::ios::binary);
+    std::string bytes(policyLimit + 1, '\0');
+    file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (file.bad() || !file.eof() || file.gcount() > static_cast<std::streamsize>(policyLimit)) {
+        status_.accessibleName = policyError;
         return;
     }
-    const auto bytes = file.read((2 << 20) + 1);
-    if (bytes.size() > (2 << 20) || file.error() != QFile::NoError)
-        m_status->setText(tr("Cannot read policy. The file must be at most 2 MiB."));
-    else
-        m_policy->setPlainText(QString::fromUtf8(bytes));
+    bytes.resize(static_cast<std::size_t>(file.gcount()));
+    policy_->setText(std::move(bytes));
+    status_.accessibleName.clear();
 }
 
 void SnapshotAuditDialog::runCheck()
 {
-    if (m_source->currentIndex() < 0) {
-        m_status->setText(tr("Choose a snapshot or run an investigation first."));
+    if (source_->currentIndex() >= source_->count()) {
+        status_.accessibleName = "Choose a snapshot or run an investigation first.";
         return;
     }
-    QJsonObject params{{"scrutiny", m_scrutiny->currentText()}};
-    if (m_source->currentData().isValid())
-        params["snapshot"] = m_source->currentData().toString();
+    const auto& yaml = policy_->text();
+    if (yaml.size() > policyLimit) {
+        status_.accessibleName = policyError;
+        return;
+    }
+    Object params{{"scrutiny", scrutiny_->currentText()}};
+    if (source_->currentData().empty())
+        params["token"] = token_;
     else
-        params["token"] = m_token;
-    if (m_against->currentData().isValid())
-        params["against"] = m_against->currentData().toString();
-    if (!m_policy->toPlainText().trimmed().isEmpty())
-        params["policy_yaml"] = m_policy->toPlainText();
-    m_checks->setRowCount(0);
-    begin(m_engine->requestCheck(params));
+        params["snapshot"] = source_->currentData();
+    if (!against_->currentData().empty())
+        params["against"] = against_->currentData();
+    if (!trimAscii(yaml).empty())
+        params["policy_yaml"] = yaml;
+    checks_->setRows({});
+    begin([&](EngineClient& engine) { return engine.requestCheck(params); });
 }
 
-void SnapshotAuditDialog::complete(const QString &id, const QString &method, const QJsonValue &value)
+void SnapshotAuditDialog::complete(const std::string& id, const std::string& method, const Value& value)
 {
-    if (id != m_request || id.isEmpty())
+    if (!finishRequest(id, {}))
         return;
-    m_request.clear();
-    m_tabs->setEnabled(true);
-    m_status->clear();
-    const auto payload = value.toObject();
-    if (method == "snapshot.list")
-        populateList(payload["snapshots"].toArray());
-    else if (method == "snapshot.show")
-        populateReports(payload["batch"].toObject()["reports"].toArray());
-    else if (method == "snapshot.export") {
-        QSaveFile file(m_exportPath);
-        const auto content = payload["content"].toString().toUtf8();
-        if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size() || !file.commit())
-            m_status->setText(file.errorString());
+    const auto& payload = object(value);
+    if (method == "snapshot.list") {
+        populateList(array(payload, "snapshots"));
+    } else if (method == "snapshot.show") {
+        const auto* batch = getObject(payload, "batch");
+        if (batch)
+            populateReports(array(*batch, "reports"));
         else
-            m_status->setText(tr("Snapshot exported."));
-    } else if (method == "diff.run")
+            populateReports({});
+    } else if (method == "snapshot.export") {
+        std::string error;
+        const auto content = getString(payload, "content");
+        if (!content)
+            status_.accessibleName = "Missing snapshot content.";
+        else if (nuski::core::AtomicFile::write(nativePath(exportPath_), *content, &error, true))
+            status_.accessibleName = "Snapshot exported.";
+        else
+            status_.accessibleName = error;
+    } else if (method == "diff.run") {
         displayDiff(payload);
-    else if (method == "check.run")
+    } else if (method == "check.run") {
         displayCheck(payload);
-    else
+    } else {
         refresh();
-}
-
-void SnapshotAuditDialog::populateList(const QJsonArray &snapshots)
-{
-    const QList<QComboBox *> selectors{m_snapshot, m_before, m_after, m_source, m_against};
-    for (auto *box : selectors)
-        box->clear();
-    if (!m_token.isEmpty())
-        m_source->addItem(tr("Active result"));
-    m_against->addItem(tr("No baseline"));
-    for (const auto &value : snapshots) {
-        const auto entry = value.toObject();
-        const auto id = entry["id"].toString();
-        const auto name = QStringList{entry["label"].toString(), ReportView::details(entry["targets"]),
-            entry["created_at"].toString(), id}.join("  ");
-        for (auto *box : selectors)
-            box->addItem(name.trimmed(), id);
-    }
-    if (snapshots.size() >= 2)
-        m_before->setCurrentIndex(1);
-    m_status->setText(tr("%1 saved snapshots").arg(snapshots.size()));
-}
-
-void SnapshotAuditDialog::populateReports(const QJsonArray &reports)
-{
-    m_reports->clear();
-    m_reports->setVisible(reports.size() > 1);
-    m_result->clearResult();
-    for (const auto &value : reports) {
-        const auto report = value.toObject();
-        m_reports->addItem(report["subject"].toObject()["canonical"].toString(), report);
     }
 }
 
-void SnapshotAuditDialog::displayDiff(const QJsonObject &payload)
+void SnapshotAuditDialog::populateList(const Array& snapshots)
 {
-    for (const auto &value : payload["changes"].toArray()) {
-        const auto change = value.toObject();
-        appendRow(m_diff, {change["path"].toString(), change["kind"].toString(),
-                           ReportView::details(change["before"]), ReportView::details(change["after"])});
-        const int row = m_diff->rowCount() - 1;
-        m_diff->item(row, 2)->setBackground(QColor(210, 60, 55, 60));
-        m_diff->item(row, 3)->setBackground(QColor(20, 177, 80, 60));
+    std::vector<std::string> names, ids;
+    for (const auto& entry : snapshots) {
+        const auto& item = object(entry);
+        const auto id = getStringOr(item, "id");
+        if (id.empty())
+            continue;
+        names.push_back(trimAscii(joinStrings({getStringOr(item, "label"), details(item, "targets"),
+                                              getStringOr(item, "created_at"), id}, "  ")));
+        ids.push_back(id);
     }
-    AdaptiveItemView::refresh(m_diff);
-    m_status->setText(tr("%1 changes  %2").arg(m_diff->rowCount()).arg(ReportView::details(payload["warnings"])));
+    snapshot_->setOptions(names, ids);
+    snapshotChanged();
+    allow_->setChecked(false);
+    before_->setOptions(names, ids, ids.size() >= 2 ? 1 : 0);
+    after_->setOptions(names, ids);
+    status_.accessibleName = std::to_string(ids.size()) + " saved snapshots";
+
+    if (token_.empty())
+        source_->setOptions(names, ids);
+    names.insert(names.begin(), "No baseline");
+    ids.insert(ids.begin(), "");
+    against_->setOptions(names, ids);
+    if (!token_.empty()) {
+        names.front() = "Active result";
+        source_->setOptions(std::move(names), std::move(ids));
+    }
 }
 
-void SnapshotAuditDialog::displayCheck(const QJsonObject &payload)
+void SnapshotAuditDialog::snapshotChanged()
 {
-    for (const auto &value : payload["results"].toArray()) {
-        const auto rule = value.toObject();
-        appendRow(m_checks, {rule["rule_id"].toString(), rule["subject"].toObject()["canonical"].toString(),
-            rule["status"].toString(), rule["severity"].toString(), rule["message"].toString(), ReportView::details(rule["evidence"])});
+    const bool valid = snapshot_->currentIndex() < snapshot_->count();
+    for (auto* button : {show_, export_, remove_})
+        button->states.enabled = valid;
+    reports_.clear();
+    report_->clear();
+    report_->visible = false;
+    result_->clearResult();
+}
+
+void SnapshotAuditDialog::populateReports(const Array& reports)
+{
+    result_->clearResult();
+    reports_ = reports;
+    std::vector<std::string> names;
+    for (const auto& report : reports_)
+        names.push_back(canonical(object(report)));
+    report_->visible = names.size() > 1;
+    report_->setOptions(std::move(names));
+    showReport();
+}
+
+void SnapshotAuditDialog::showReport()
+{
+    const auto index = report_->currentIndex();
+    if (index < reports_.size())
+        result_->setReportItem({{"input", report_->currentText()}, {"report", reports_[index]}});
+}
+
+void SnapshotAuditDialog::displayDiff(const Object& payload)
+{
+    std::vector<DataGridView::Row> rows;
+    // DataGridView chooses text contrast against the cell color, so resolve alpha first.
+    const auto before = nuski::blend({210, 60, 55, 60}, ctx_.theme.surface);
+    const auto after = nuski::blend({20, 177, 80, 60}, ctx_.theme.surface);
+    for (const auto& entry : array(payload, "changes")) {
+        const auto& change = object(entry);
+        rows.push_back({{{getStringOr(change, "path")}, {getStringOr(change, "kind")},
+                         {details(change, "before"), {}, before},
+                         {details(change, "after"), {}, after}}});
     }
-    AdaptiveItemView::refresh(m_checks);
-    auto summary = ReportView::details(payload["summary"]);
-    m_status->setText(summary.replace("\n", "   ") + "   " + ReportView::details(payload["errors"]));
+    diff_->setRows(std::move(rows));
+    status_.accessibleName = std::to_string(diff_->rowCount()) + " changes  " + details(payload, "warnings");
+}
+
+void SnapshotAuditDialog::displayCheck(const Object& payload)
+{
+    std::vector<DataGridView::Row> rows;
+    for (const auto& entry : array(payload, "results")) {
+        const auto& rule = object(entry);
+        rows.push_back({{{getStringOr(rule, "rule_id")}, {canonical(rule)}, {getStringOr(rule, "status")},
+                         {getStringOr(rule, "severity")}, {getStringOr(rule, "message")}, {details(rule, "evidence")}}});
+    }
+    checks_->setRows(std::move(rows));
+    auto summary = details(payload, "summary");
+    for (auto i = summary.find('\n'); i != std::string::npos; i = summary.find('\n', i + 3))
+        summary.replace(i, 1, "   ");
+    status_.accessibleName = summary + "   " + details(payload, "errors");
 }

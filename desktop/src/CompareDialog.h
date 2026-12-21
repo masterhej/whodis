@@ -1,21 +1,24 @@
 #pragma once
 
-#include <QDialog>
-#include <QJsonObject>
+#include "JsonUtil.h"
 
-class QComboBox;
-class QTableWidget;
+#include <nuski/ui/overlays.h>
 
-class CompareDialog final : public QDialog
-{
-    Q_OBJECT
+class DynamicComboBox;
+class DataGridView;
+
+class CompareDialog final : public nuski::ui::ModalDialog {
 public:
-    explicit CompareDialog(const QList<QJsonObject> &items, int selected = 0, QWidget *parent = nullptr);
+    static CompareDialog& open(nuski::ui::OverlayStack&, nuski::ui::UiContext&,
+                               std::vector<JsonUtil::Object> items, std::size_t selected = 0);
+    void onDismiss(nuski::ui::UiContext&) override;
 
 private:
+    CompareDialog(std::vector<JsonUtil::Object>, std::size_t selected);
     void refresh();
-    QList<QStringList> m_summaries;
-    QComboBox *m_left;
-    QComboBox *m_right;
-    QTableWidget *m_table;
+
+    std::vector<JsonUtil::Object> items_;
+    DynamicComboBox *left_, *right_;
+    DataGridView* table_;
+    nuski::ScopedConnection close_;
 };

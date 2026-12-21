@@ -31,11 +31,17 @@ check_cpp() {
 
   complexity_build_dir=$(mktemp -d)
   trap 'rm -rf -- "$complexity_build_dir"' EXIT HUP INT TERM
+  # CMake reads CMAKE_PREFIX_PATH directly from the environment.
+  if [ -n "${NUSKI_SOURCE_DIR:-}" ]; then
+    set -- "-DNUSKI_SOURCE_DIR=$NUSKI_SOURCE_DIR"
+  else
+    set -- -DWHODIS_REQUIRE_PINNED_NUSKI=ON
+  fi
   cmake -S "$repo_root/desktop" -B "$complexity_build_dir" -G Ninja \
     -DCMAKE_CXX_COMPILER=clang++ \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     -DBUILD_TESTING=OFF \
-    -DWHODIS_VERSION=complexity
+    -DWHODIS_VERSION=complexity "$@"
 
   echo "Checking C++ cognitive complexity (maximum 50)..."
   clang-tidy -p "$complexity_build_dir" \

@@ -17,8 +17,9 @@ Security vulnerabilities should be reported privately as described in
 
 ## Development
 
-Whodis requires Go 1.26 or newer. The native desktop build also needs CMake,
-Ninja, Qt 6 Core/Gui/Widgets/Test, and a C++17 compiler.
+Whodis requires Go 1.26 or newer. The native desktop build also needs Git,
+CMake, Ninja, and a C++20 compiler to build and statically link Nuski.
+Install a TrueType font on minimal Linux systems for the headless audit.
 
 ```sh
 git clone https://github.com/masterhej/whodis.git
@@ -37,7 +38,8 @@ for example:
 go -C v2 test . -run '^$' -fuzz=FuzzSubjectAndEndpointParsing -fuzztime=30s
 ```
 
-See [desktop/README.md](../desktop/README.md) for GUI build instructions. Keep
+See [desktop/README.md](../desktop/README.md) for GUI build instructions and
+run `build-gui/bin/whodis-gui --headless-audit` to check startup locally. Keep
 network-dependent behavior behind injectable providers or local fixtures;
 tests must not consume public registry or Globalping quota.
 

@@ -1,31 +1,23 @@
 # Native screenshot provenance
 
-Refreshed 2026-12-19 for Whodis v2.6.0.
+Captured on 2026-12-20 for Whodis v2.7.0.
 
-The seven `whodis-gui-*.png` images render the real Qt 6 application widgets
-(`MainWindow`, `ResultWidget`, `CompareDialog`, and `BatchWindow`) using Qt
-6.12.1 on Linux with a dark Fusion palette. Main window views use 1280 × 820
-logical pixels; the batch workspace uses 1280 × 900. `QT_SCALE_FACTOR=2`
-produces 2560 × 1640 and 2560 × 1800 files, respectively. No image was enlarged
+The seven `whodis-gui-*.png` screenshots show the unmodified C++20 application
+widgets `MainWindow`, `ResultWidget`, `CompareDialog`, and `BatchWindow`.
+Nuski v0.1.0 rendered them in dark mode at 2× scale. No image was enlarged
 after capture.
 
-All input is synthetic RFC 2606 / RFC 5737 / RFC 3849 documentation data:
-reserved example domains (`example.com`, `example.org`, `example.net`,
-`docs.example`, `mail.example`, `unregistered.example`), the `192.0.2.0/24`
-IPv4 documentation range, the `2001:db8::/32` IPv6 documentation range,
-documentation ASN `AS64496`, and fictional registrar, DNS, TLS, mail, stack,
-and cloud-range records. Technology labels demonstrate the interface; they are
-not claims about live websites. No private domains, customer records, tokens,
-or credentials are included.
+| View | Logical size | PNG size at 2× |
+|---|---|---|
+| Registration, DNS Query, Findings, Stack, Research, and tab comparison | 1280 × 820 | 2560 × 1640 |
+| Streaming batch workspace | 1280 × 900 | 2560 × 1800 |
 
-The offscreen capture harness drives the unmodified `MainWindow`,
-`CompareDialog`, and `BatchWindow` classes via a local synthetic JSON-RPC
-protocol-v6 responder, then grabs the rendered native Qt widgets. It does not
-redraw or mock the interface. Multi-tab registration/overview, inline DNS query
-workbench, findings, master/detail stack evidence, research pivots, side-by-side
-tab comparison, and streaming batch workflows are shown. Native fonts and widget
-styles vary by OS. Existing CLI illustrations remain separate from this native
-desktop refresh.
+Only the lookup data is synthetic. It uses reserved example domains such as
+`example.com` and `example.org` (RFC 2606), IPv4 addresses in `192.0.2.0/24`
+(RFC 5737), IPv6 addresses in `2001:db8::/32` (RFC 3849), and documentation
+ASN `AS64496`. The registrar, DNS, TLS, mail, technology, and cloud-range
+records are fictional. No private domains, customer records, tokens, or
+credentials are included. The CLI illustrations are separate from this refresh.
 
-Automatic GitHub Actions triggers are disabled. Screenshot refreshes and
-verification run locally; do not start hosted workflows without approval.
+Automatic GitHub Actions triggers are disabled. Refresh and verify screenshots
+locally. Hosted workflows require approval.

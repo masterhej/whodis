@@ -1,89 +1,100 @@
 #pragma once
 
-#include <QHash>
-#include <QJsonObject>
-#include <QMainWindow>
-#include <QPointer>
-#include <QVector>
+#include "BatchTableModel.h"
+#include "ResultWidget.h"
 
-#include <functional>
+#include <nuski/ui/app_chrome.h>
+#include <nuski/ui/desktop_controls.h>
+#include <nuski/ui/rich_controls.h>
 
-class BatchFilterProxyModel;
-class BatchTableModel;
 class EngineClient;
-class QCheckBox;
-class QComboBox;
-class QLineEdit;
-class QPlainTextEdit;
-class QProgressBar;
-class QPushButton;
-class QSpinBox;
-class QTableView;
-class ResultWidget;
 
-class BatchWindow final : public QMainWindow
-{
-    Q_OBJECT
-
+class BatchWindow final : public nuski::ui::FlexBox {
 public:
-    explicit BatchWindow(EngineClient *engine, std::function<QJsonObject()> currentOptions = {},
-                         QWidget *parent = nullptr);
+    using Options = std::function<JsonUtil::Object()>;
+    using FilePicker = std::function<std::string(const nuski::window::FileDialogOptions&)>;
 
-protected:
-    void closeEvent(QCloseEvent *event) override;
+    explicit BatchWindow(EngineClient* engine, Options currentOptions = {},
+                         JsonUtil::Array linkProviders = {});
+    ~BatchWindow() override;
 
-private slots:
+    void setInvestigationLinkProviders(const JsonUtil::Array& providers);
+    void setOpenFilePicker(FilePicker picker) { openFile_ = std::move(picker); }
+    void setSaveFilePicker(FilePicker picker) { saveFile_ = std::move(picker); }
+
     void importTargets();
     void startLookup();
-    void cancelLookup();
     void retryFailed();
+    void cancelLookup();
     void exportResults();
-    void handleResponse(const QString &id, const QString &method, const QJsonValue &result);
-    void handleFailure(const QString &id, const QString &method, const QString &message);
-    void handleProgress(const QJsonObject &progress);
-    void handleItem(const QJsonObject &notification);
-    void showSelectedResult();
 
 private:
-    QStringList targetsFromEditor() const;
-    QJsonObject lookupOptions() const;
-    void beginLookup(const QStringList &targets);
-    void beginRetry(const QStringList &targets, const QVector<int> &indexes);
-    void updateRow(int index, const QJsonObject &item);
-    int selectedItemIndex() const;
-    void selectItemIndex(int index);
-    void requestRawIfNeeded(int index);
-    void finishLookup(bool canceled, const QString &error = {});
-    void setBusy(bool busy);
-    void showExportError(const QString &message);
-
-    struct PendingRawRequest {
-        QString token;
-        int index = -1;
+    using Object = JsonUtil::Object;
+    using Strings = std::vector<std::string>;
+    struct PendingRaw {
+        std::string token;
+        int index;
     };
 
-    QPointer<EngineClient> m_engine;
-    QPlainTextEdit *m_targets;
-    QComboBox *m_mode;
-    QSpinBox *m_workers;
-    QPushButton *m_start;
-    QPushButton *m_cancel;
-    QPushButton *m_retry;
-    QPushButton *m_export;
-    QLineEdit *m_search;
-    QComboBox *m_statusFilter;
-    QCheckBox *m_privacyRedact;
-    QProgressBar *m_progress;
-    BatchTableModel *m_model;
-    BatchFilterProxyModel *m_proxy;
-    QTableView *m_table;
-    ResultWidget *m_result;
-    QString m_activeRequest;
-    QString m_token;
-    QVector<int> m_activeReplaceIndexes;
-    QHash<QString, QString> m_pendingExports;
-    QHash<QString, PendingRawRequest> m_pendingRawRequests;
-    QString m_resultMode;
-    std::function<QJsonObject()> m_currentOptions;
-    bool m_cancelRequested = false;
+    void buildToolbar();
+    void buildBody();
+    void paintChildren(nuski::gfx::Painter&, nuski::ui::UiContext&) override;
+    void connectEngine(EngineClient&);
+    void updateControls();
+    void status(std::string message);
+    void requestFrame();
+    void warning(const std::string& title, const std::string& message);
+    std::string pickFile(bool save);
+    Object lookupOptions() const;
+    void run(const Strings& targets);
+    void handleItem(const Object& notification);
+    void handleProgress(const Object& payload);
+    void handleResponse(const std::string& id, const std::string& method, const JsonUtil::Value&);
+    void handleFailure(const std::string& id, const std::string& method, const std::string& message);
+    void complete(const Object& response);
+    void finishLookup(bool canceled, const std::string& error = {});
+    void setSorting(bool enabled);
+    void refreshTable(bool preserveScroll = true);
+    void showSelectedResult();
+    void requestRawIfNeeded();
+    void receiveRaw(const std::string& id, const Object& response);
+    void writeExport(const std::string& id, const Object& response);
+
+    nuski::WeakRef<EngineClient> engine_;
+    Options currentOptions_;
+    FilePicker openFile_, saveFile_;
+    nuski::ui::Button *import_, *start_, *cancel_, *retry_, *export_;
+    DynamicComboBox *mode_, *statusFilter_;
+    nuski::ui::SpinBox* workers_;
+    nuski::ui::CheckBox* privacyRedact_;
+    nuski::ui::TextEdit* targets_;
+    nuski::ui::ProgressBar* progress_;
+    DataGridView* table_;
+    ResultWidget* result_;
+    nuski::ui::StatusBar* status_;
+
+    BatchTableModel model_;
+    std::string activeRequest_, token_, resultMode_;
+    std::vector<int> activeReplaceIndices_;
+    std::map<std::string, std::string> pendingExports_;
+    std::map<std::string, PendingRaw> pendingRawRequests_;
+    int selectedSource_ = -1, total_ = 0;
+    int sortColumn_ = -1;
+    nuski::ui::SortOrder sortOrder_ = nuski::ui::SortOrder::None;
+    bool rebuilding_ = false, cancelRequested_ = false;
+};
+
+// Keep the host alive alongside the main window. A native close releases the session.
+class BatchWindowHost final : public nuski::WeakAnchor {
+public:
+    BatchWindowHost(nuski::EventLoop& loop, EngineClient* engine, BatchWindow::Options options = {},
+                    JsonUtil::Array providers = {}, bool headless = false);
+    ~BatchWindowHost();
+    WindowSession* session() const { return session_.get(); }
+    BatchWindow* view() const { return view_; }
+    void close();
+
+private:
+    std::unique_ptr<WindowSession> session_;
+    BatchWindow* view_ = nullptr;
 };

@@ -1,8 +1,13 @@
 # Whodis desktop application
 
-`whodis-gui` is a Qt 6 Widgets application backed by the same Go lookup library
-as the `whodis` CLI. The desktop package includes `whodis-gui-engine` as a
-private helper; users do not need to install or run the CLI.
+`whodis-gui` is a native C++20 workbench built with **Nuski v0.1.0**. It
+shares the Go lookup library with the `whodis` CLI and bundles a private
+`whodis-gui-engine` helper, so you can run it without installing the CLI.
+
+Whodis uses native window icons and negotiates system title bars with the
+window manager. Keyboard navigation shows focus rings, and desktop menus
+keep submenus open as the pointer moves diagonally toward them. Raw responses,
+policy YAML, batch input, and Help code examples use a monospace font.
 
 The main window is a multi-tab investigation workbench with Back/Forward
 history (`Alt+Left`/`Alt+Right`), an inline DNS Query bar (record type chips,
@@ -47,29 +52,32 @@ engine cannot start. It is a modeless, searchable native window backed by the
 same embedded topic catalog as `whodis help`. The menu also provides explicit
 HTTPS links to the homepage, complete online documentation, and issue tracker.
 
-Qt Widgets deliberately uses the active platform style. Windows receives
-standard Windows controls, Plasma can use its configured Qt platform theme,
-and macOS receives the native macOS Qt style. Whodis does not replace those
-controls with a custom web-style skin.
+Nuski renders the interface on the GPU using Vulkan on Linux, Metal on macOS,
+and D3D12 on Windows. It automatically falls back to software rendering when
+GPU rendering is unavailable.
 
 ## Build locally
 
-Install Go, CMake, Ninja, a C++17 compiler, and Qt 6.2 or newer with the Core,
-Gui, Widgets, and Test development components. Then run from the repository
-root:
+Install Go 1.26 or newer, Git, CMake, Ninja, and a C++20 compiler. On minimal
+Linux systems, install a TrueType font such as DejaVu Sans (`fonts-dejavu-core`
+on Ubuntu). From the repository root, build with the pinned
+[Nuski](https://github.com/cyberfracture/nuski) revision and run the tests.
 
 ```bash
 cmake -S desktop -B build-gui -G Ninja \
   -DWHODIS_VERSION=dev \
+  -DWHODIS_REQUIRE_PINNED_NUSKI=ON \
   -DBUILD_TESTING=ON
 cmake --build build-gui --parallel
 ctest --test-dir build-gui --output-on-failure
+./build-gui/bin/whodis-gui --headless-audit
 ```
 
-CI additionally compiles and exercises the widgets under AddressSanitizer and
-UndefinedBehaviorSanitizer. The widget suite starts the real private engine for
-cancellation and child-window lifecycle coverage while keeping network access
-out of the tests.
+To use an existing checkout of the pinned revision, add
+`-DNUSKI_SOURCE_DIR=../nuski` to the configure command. The headless audit
+checks startup without opening a window. CI also runs the desktop tests
+under AddressSanitizer and UndefinedBehaviorSanitizer with
+`-DNUSKI_SANITIZERS=ON`.
 
 The application and private engine are written to `build-gui/bin`. Run the app
 from there so it finds the adjacent development engine:
@@ -114,12 +122,13 @@ One stable tag builds both applications:
   each with embedded external-update information and a matching `.zsync` file.
   See [packaging guidance](../.github/maintainers/PACKAGING.md) for catalog and
   release validation.
-- Windows jobs publish amd64 and arm64 per-user installers and portable ZIPs.
+- Windows jobs publish amd64 and arm64 per-user NSIS installers and portable ZIPs.
 - macOS publishes one universal DMG for Intel and Apple silicon.
 
-Desktop artifacts are currently unsigned. The Linux AppImages and
-Windows/macOS bundles include the Qt runtime and its license notices. The AUR
-`whodis-gui` package builds from source and uses Arch's shared Qt package.
+Desktop artifacts are currently unsigned. Whodis links Nuski statically and
+has no Qt dependencies. Packages include
+[third-party notices](packaging/THIRD_PARTY_NOTICES.md), `Unicode-3.0.txt`,
+and `Go-Licenses`. The AUR package builds Nuski from the same pinned source.
 
 The release workflow publishes CLI and GUI files on the same GitHub Release,
 while the AUR keeps separate `whodis` and `whodis-gui` packages so servers do

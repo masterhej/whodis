@@ -1,452 +1,317 @@
 #include "BatchTableModel.h"
 
-#include <QHash>
-#include <QJsonArray>
-#include <QStringList>
+#include "ReportFormat.h"
 
-#include <initializer_list>
+#include <algorithm>
+#include <set>
+#include <utility>
 
 namespace {
 
-QString eventDate(const QJsonObject &result, const QStringList &actions)
+using namespace JsonUtil;
+
+const Object& child(const Object& parent, std::string_view key)
 {
-    const QJsonArray events = result.value(QStringLiteral("object")).toObject().value(QStringLiteral("events")).toArray();
-    for (const QJsonValue &value : events) {
-        const QJsonObject event = value.toObject();
-        if (actions.contains(event.value(QStringLiteral("action")).toString(), Qt::CaseInsensitive))
-            return event.value(QStringLiteral("date")).toString();
+    static const Object empty;
+    const auto* result = getObject(parent, key);
+    return result ? *result : empty;
+}
+
+std::string expiration(const Object& info)
+{
+    const auto* events = getArray(info, "events");
+    if (!events)
+        return {};
+    for (const auto& value : *events) {
+        const auto* event = asObject(value);
+        if (!event)
+            continue;
+        const auto action = toLowerAscii(getStringOr(*event, "action"));
+        if (action == "expiration" || action == "expiry" || action == "expires")
+            return getStringOr(*event, "date");
     }
     return {};
 }
 
-QString dnsRecordTypes(const QJsonArray &records)
+std::string recordTooltip(const Array& records)
 {
-    QStringList types;
-    for (const QJsonValue &value : records) {
-        const QString type = value.toObject().value(QStringLiteral("type")).toString().toUpper();
-        if (!type.isEmpty() && !types.contains(type))
-            types.append(type);
-    }
-    types.sort(Qt::CaseInsensitive);
-    return types.join(QStringLiteral(", "));
-}
-
-QJsonArray dnsOperationRecords(const QJsonObject &dns)
-{
-    QJsonArray records;
-    QHash<QString, int> indexes;
-    const auto append = [&records, &indexes](const QJsonArray &values) {
-        for (const QJsonValue &value : values) {
-            const QJsonObject record = value.toObject();
-            QString name = record.value(QStringLiteral("name")).toString().trimmed().toLower();
-            while (name.endsWith(QLatin1Char('.')))
-                name.chop(1);
-            const QString key = name + QLatin1Char('\0')
-                + record.value(QStringLiteral("type")).toString().trimmed().toUpper() + QLatin1Char('\0')
-                + record.value(QStringLiteral("value")).toString();
-            const auto existing = indexes.constFind(key);
-            if (existing != indexes.cend()) {
-                const int index = existing.value();
-                if (record.value(QStringLiteral("ttl")).toInt() > records.at(index).toObject().value(QStringLiteral("ttl")).toInt())
-                    records.replace(index, record);
-                continue;
-            }
-            indexes.insert(key, records.size());
-            records.append(record);
+    std::set<std::string> types;
+    for (const auto& value : records) {
+        if (const auto* record = asObject(value)) {
+            auto type = toUpperAscii(getStringOr(*record, "type"));
+            if (!type.empty())
+                types.insert(std::move(type));
         }
-    };
-    append(dns.value(QStringLiteral("inventory")).toObject().value(QStringLiteral("records")).toArray());
-    append(dns.value(QStringLiteral("transfer")).toObject().value(QStringLiteral("records")).toArray());
-    for (const QJsonValue &messageValue : dns.value(QStringLiteral("messages")).toArray()) {
-        const QJsonObject message = messageValue.toObject();
-        append(message.value(QStringLiteral("answer")).toArray());
-        append(message.value(QStringLiteral("authority")).toArray());
-        append(message.value(QStringLiteral("additional")).toArray());
     }
-    for (const QJsonValue &remoteValue : dns.value(QStringLiteral("remote")).toArray())
-        append(remoteValue.toObject().value(QStringLiteral("answers")).toArray());
-    return records;
+    if (types.empty())
+        return {};
+    return "Record types: " + joinStrings({types.begin(), types.end()}, ", ");
 }
 
-bool hasNonEmptyStringField(const QJsonObject &object, std::initializer_list<QLatin1String> keys)
+std::string errorMessages(const Array& errors)
 {
-    for (const QLatin1String key : keys) {
-        if (!object.value(key).toString().trimmed().isEmpty())
-            return true;
+    std::vector<std::string> messages;
+    for (const auto& value : errors) {
+        const auto* error = asObject(value);
+        messages.push_back(error ? getStringOr(*error, "message") : "");
     }
-    return false;
-}
-
-bool hasNonEmptyArrayField(const QJsonObject &object, std::initializer_list<QLatin1String> keys)
-{
-    for (const QLatin1String key : keys) {
-        if (!object.value(key).toArray().isEmpty())
-            return true;
-    }
-    return false;
-}
-
-bool hasPopulatedRegistration(const QJsonObject &registration)
-{
-    if (registration.isEmpty())
-        return false;
-    if (!registration.value(QStringLiteral("sources")).toArray().isEmpty())
-        return true;
-    const QJsonObject route = registration.value(QStringLiteral("route")).toObject();
-    if (hasNonEmptyStringField(route, {QLatin1String("protocol"), QLatin1String("endpoint")}))
-        return true;
-    const QJsonObject object = registration.value(QStringLiteral("object")).toObject();
-    return hasNonEmptyStringField(object, {
-               QLatin1String("name"), QLatin1String("handle"), QLatin1String("registrar"),
-               QLatin1String("registry"), QLatin1String("asn"), QLatin1String("asn_name"),
-               QLatin1String("start_address"), QLatin1String("end_address"), QLatin1String("country"),
-           })
-        || hasNonEmptyArrayField(object, {
-               QLatin1String("events"), QLatin1String("nameservers"), QLatin1String("entities"),
-               QLatin1String("status"), QLatin1String("cidr"), QLatin1String("notices"),
-           })
-        || !object.value(QStringLiteral("extras")).toObject().isEmpty();
-}
-
-bool hasPopulatedDNS(const QJsonObject &dns)
-{
-    if (dns.isEmpty())
-        return false;
-    if (!dnsOperationRecords(dns).isEmpty() || !dns.value(QStringLiteral("differences")).toArray().isEmpty())
-        return true;
-    if (!dns.value(QStringLiteral("inventory")).toObject().value(QStringLiteral("nameservers")).toArray().isEmpty()
-        || !dns.value(QStringLiteral("transfer")).toObject().value(QStringLiteral("nameservers")).toArray().isEmpty())
-        return true;
-    for (const QJsonValue &messageValue : dns.value(QStringLiteral("messages")).toArray()) {
-        const QJsonObject message = messageValue.toObject();
-        if (message.value(QStringLiteral("error")).toString().trimmed().isEmpty()
-            && !message.value(QStringLiteral("rcode")).toString().trimmed().isEmpty())
-            return true;
-    }
-    for (const QJsonValue &hopValue : dns.value(QStringLiteral("trace")).toArray()) {
-        const QJsonObject hop = hopValue.toObject();
-        if (hasNonEmptyArrayField(hop, {QLatin1String("nameservers"), QLatin1String("addresses")})
-            || (hop.value(QStringLiteral("error")).toString().trimmed().isEmpty()
-                && hasNonEmptyStringField(hop, {QLatin1String("rcode"), QLatin1String("server")})))
-            return true;
-    }
-    for (const QJsonValue &remoteValue : dns.value(QStringLiteral("remote")).toArray()) {
-        const QJsonObject remote = remoteValue.toObject();
-        if (remote.value(QStringLiteral("error")).toString().trimmed().isEmpty()
-            && !remote.value(QStringLiteral("status")).toString().trimmed().isEmpty())
-            return true;
-    }
-    return false;
-}
-
-bool hasPopulatedDiagnosis(const QJsonObject &diagnosis)
-{
-    if (diagnosis.isEmpty())
-        return false;
-    return hasPopulatedDNS(diagnosis.value(QStringLiteral("dns")).toObject())
-        || hasPopulatedDNS(diagnosis.value(QStringLiteral("delegation")).toObject())
-        || hasNonEmptyArrayField(diagnosis, {
-               QLatin1String("reachability"), QLatin1String("http"), QLatin1String("tls"),
-               QLatin1String("mail"), QLatin1String("services"), QLatin1String("path"),
-               QLatin1String("findings"),
-           })
-        || !diagnosis.value(QStringLiteral("policies")).toObject().isEmpty();
-}
-
-bool hasPopulatedInvestigation(const QJsonObject &investigation)
-{
-    if (investigation.isEmpty())
-        return false;
-    return !investigation.value(QStringLiteral("summary")).toString().trimmed().isEmpty()
-        || hasNonEmptyArrayField(investigation, {
-               QLatin1String("components"), QLatin1String("networks"),
-               QLatin1String("related"), QLatin1String("links"), QLatin1String("findings"),
-           })
-        || !investigation.value(QStringLiteral("homepage")).toObject().isEmpty();
-}
-
-bool populatedResults(const QJsonObject &report)
-{
-    return hasPopulatedRegistration(report.value(QStringLiteral("registration")).toObject())
-        || hasPopulatedDNS(report.value(QStringLiteral("dns")).toObject())
-        || hasPopulatedDiagnosis(report.value(QStringLiteral("diagnosis")).toObject())
-        || hasPopulatedInvestigation(report.value(QStringLiteral("investigation")).toObject())
-        || !report.value(QStringLiteral("findings")).toArray().isEmpty();
-}
-
-QStringList errorMessages(const QJsonArray &errors)
-{
-    QStringList messages;
-    for (const QJsonValue &value : errors)
-        messages.append(value.toObject().value(QStringLiteral("message")).toString());
-    return messages;
+    return joinStrings(messages, "; ");
 }
 
 } // namespace
 
-BatchTableModel::BatchTableModel(QObject *parent)
-    : QAbstractTableModel(parent)
+BatchTableModel::Row BatchTableModel::makeRow(JsonUtil::Object item)
 {
-}
-
-int BatchTableModel::rowCount(const QModelIndex &parent) const
-{
-    return parent.isValid() ? 0 : m_rows.size();
-}
-
-int BatchTableModel::columnCount(const QModelIndex &parent) const
-{
-    return parent.isValid() ? 0 : ColumnCount;
-}
-
-QVariant BatchTableModel::data(const QModelIndex &index, int role) const
-{
-    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size())
-        return {};
-    const Row &row = m_rows.at(index.row());
-    if (role == ItemIndexRole || role == Qt::UserRole)
-        return index.row();
-    if (role == StatusCategoryRole)
-        return row.statusCategory;
-    if (role == Qt::ToolTipRole && index.column() == DnsRecordsColumn)
-        return row.dnsRecordTypes.isEmpty() ? QVariant() : tr("Record types: %1").arg(row.dnsRecordTypes);
-    if (role != Qt::DisplayRole && role != Qt::EditRole)
-        return {};
-    switch (index.column()) {
-    case TargetColumn:
-        return row.target;
-    case StateColumn:
-        return row.state;
-    case ExpirationColumn:
-        return row.expiration;
-    case RegistrarColumn:
-        return row.registrar;
-    case DnsRecordsColumn:
-        return row.dnsRecordCount;
-    case StackColumn:
-        return row.summary;
-    case ProtocolColumn:
-        return row.protocol;
-    case ErrorColumn:
-        return row.error;
-    default:
-        return {};
+    Row row;
+    row.item = std::move(item);
+    const auto& report = child(row.item, "report");
+    const auto& registration = child(report, "registration");
+    const auto& info = child(registration, "object");
+    const auto& dns = ReportView::reportDNS(report);
+    row.cells[TargetColumn] = getStringOr(row.item, "input");
+    row.cells[ExpirationColumn] = expiration(info);
+    row.cells[RegistrarColumn] = getStringOr(info, "registrar");
+    if (!dns.empty()) {
+        const auto records = ReportView::operationRecords(dns);
+        row.dnsCount = static_cast<int>(records.size());
+        row.cells[DnsRecordsColumn] = std::to_string(row.dnsCount);
+        row.tooltip = recordTooltip(records);
     }
-}
-
-QVariant BatchTableModel::headerData(int section, Qt::Orientation orientation, int role) const
-{
-    if (orientation != Qt::Horizontal || role != Qt::DisplayRole)
-        return QAbstractTableModel::headerData(section, orientation, role);
-    switch (section) {
-    case TargetColumn:
-        return tr("Target");
-    case StateColumn:
-        return tr("State");
-    case ExpirationColumn:
-        return tr("Expiration");
-    case RegistrarColumn:
-        return tr("Registrar");
-    case DnsRecordsColumn:
-        return tr("DNS Records");
-    case StackColumn:
-        return tr("Stack");
-    case ProtocolColumn:
-        return tr("Protocol");
-    case ErrorColumn:
-        return tr("Error");
-    default:
-        return {};
-    }
-}
-
-Qt::ItemFlags BatchTableModel::flags(const QModelIndex &index) const
-{
-    if (!index.isValid())
-        return Qt::NoItemFlags;
-    return Qt::ItemIsEnabled | Qt::ItemIsSelectable;
-}
-
-void BatchTableModel::setTargets(const QStringList &targets)
-{
-    beginResetModel();
-    m_rows = QVector<Row>(targets.size());
-    for (int index = 0; index < targets.size(); ++index) {
-        Row &row = m_rows[index];
-        row.item = QJsonObject{{QStringLiteral("input"), targets.at(index)}};
-        row.pending = true;
-        row.stateOverride = tr("Queued");
-        recompute(row);
-    }
-    endResetModel();
-}
-
-void BatchTableModel::setItems(const QVector<QJsonObject> &items)
-{
-    beginResetModel();
-    m_rows = QVector<Row>(items.size());
-    for (int index = 0; index < items.size(); ++index) {
-        m_rows[index].item = items.at(index);
-        recompute(m_rows[index]);
-    }
-    endResetModel();
-}
-
-void BatchTableModel::setItem(int index, const QJsonObject &item)
-{
-    if (index < 0 || index >= m_rows.size())
-        return;
-    Row &row = m_rows[index];
-    row.item = item;
-    row.pending = false;
-    row.stateOverride.clear();
-    row.terminalError.clear();
-    recompute(row);
-    emit dataChanged(this->index(index, 0), this->index(index, ColumnCount - 1));
-}
-
-QJsonObject BatchTableModel::item(int index) const
-{
-    return index >= 0 && index < m_rows.size() ? m_rows.at(index).item : QJsonObject();
-}
-
-QVector<QJsonObject> BatchTableModel::items() const
-{
-    QVector<QJsonObject> result(m_rows.size());
-    for (int index = 0; index < m_rows.size(); ++index)
-        result[index] = m_rows.at(index).item;
-    return result;
-}
-
-void BatchTableModel::markPending(int index, const QString &state)
-{
-    if (index < 0 || index >= m_rows.size())
-        return;
-    Row &row = m_rows[index];
-    row.pending = true;
-    row.stateOverride = state;
-    row.terminalError.clear();
-    recompute(row);
-    emit dataChanged(this->index(index, 0), this->index(index, ColumnCount - 1));
-}
-
-void BatchTableModel::settlePending(bool canceled, const QString &error)
-{
-    bool changed = false;
-    for (Row &row : m_rows) {
-        if (!row.pending)
-            continue;
-        row.pending = false;
-        row.stateOverride = canceled ? tr("Canceled") : tr("Failed");
-        row.terminalError = error;
-        recompute(row);
-        changed = true;
-    }
-    if (changed && !m_rows.isEmpty())
-        emit dataChanged(index(0, 0), index(m_rows.size() - 1, ColumnCount - 1));
-}
-
-bool BatchTableModel::hasPopulatedResults(const QJsonObject &report)
-{
-    return populatedResults(report);
-}
-
-bool BatchTableModel::needsRawFetch(const QJsonObject &item)
-{
-    return item.value(QStringLiteral("raw_omitted")).toBool()
-        && item.value(QStringLiteral("raw_available")).toBool()
-        && item.value(QStringLiteral("raw_sources")).toArray().isEmpty();
-}
-
-void BatchTableModel::recompute(Row &row) const
-{
-    const QJsonObject item = row.item;
-    const QJsonObject report = item.value(QStringLiteral("report")).toObject();
-    const QJsonObject registration = report.value(QStringLiteral("registration")).toObject();
-    const QJsonObject object = registration.value(QStringLiteral("object")).toObject();
-    const QJsonObject route = registration.value(QStringLiteral("route")).toObject();
-    QJsonObject dns = report.value(QStringLiteral("dns")).toObject();
-    if (dns.isEmpty())
-        dns = report.value(QStringLiteral("diagnosis")).toObject().value(QStringLiteral("dns")).toObject();
-    const QJsonArray dnsRecords = dnsOperationRecords(dns);
-    const QJsonArray errors = report.value(QStringLiteral("errors")).toArray();
-    const bool hasErrors = !errors.isEmpty();
-
-    row.target = item.value(QStringLiteral("input")).toString();
-    row.expiration = eventDate(registration, {QStringLiteral("expiration"), QStringLiteral("expiry"), QStringLiteral("expires")});
-    row.registrar = object.value(QStringLiteral("registrar")).toString();
-    row.dnsRecordCount = dns.isEmpty() ? QVariant() : QVariant(dnsRecords.size());
-    row.dnsRecordTypes = dnsRecordTypes(dnsRecords);
-    row.summary = report.value(QStringLiteral("investigation")).toObject().value(QStringLiteral("summary")).toString();
-    row.protocol = route.value(QStringLiteral("protocol")).toString().toUpper();
-    row.error = !row.terminalError.isEmpty() ? row.terminalError : errorMessages(errors).join(QStringLiteral("; "));
-    if (!row.stateOverride.isEmpty()) {
-        row.state = row.stateOverride;
-        row.statusCategory = row.pending ? PendingStatus : ErrorStatus;
+    row.cells[StackColumn] = getStringOr(child(report, "investigation"), "summary");
+    row.cells[ProtocolColumn] = toUpperAscii(getStringOr(child(registration, "route"), "protocol"));
+    const auto* errors = getArray(report, "errors");
+    if (errors && !errors->empty()) {
+        row.cells[ErrorColumn] = errorMessages(*errors);
+        row.status = hasPopulatedResults(report) ? PartialStatus : ErrorStatus;
+        row.cells[StateColumn] = row.status == PartialStatus ? "Partial" : "Failed";
     } else {
-        const bool partial = hasErrors && populatedResults(report);
-        row.state = !hasErrors ? tr("Complete") : (partial ? tr("Partial") : tr("Failed"));
-        row.statusCategory = !hasErrors ? OkStatus : (partial ? PartialStatus : ErrorStatus);
+        row.status = OkStatus;
+        row.cells[StateColumn] = "Complete";
+    }
+    return row;
+}
+
+void BatchTableModel::setTargets(const std::vector<std::string>& targets)
+{
+    rows_.clear();
+    rows_.reserve(targets.size());
+    for (const auto& target : targets) {
+        auto& row = rows_.emplace_back();
+        row.item.emplace("input", target);
+        row.cells[TargetColumn] = target;
+        row.cells[StateColumn] = "Queued";
+    }
+    dirty_ = true;
+}
+
+void BatchTableModel::setItems(std::vector<JsonUtil::Object> items)
+{
+    rows_.clear();
+    rows_.reserve(items.size());
+    for (auto& item : items)
+        rows_.push_back(makeRow(std::move(item)));
+    dirty_ = true;
+}
+
+void BatchTableModel::setItem(int index, JsonUtil::Object item)
+{
+    if (index < 0 || index >= sourceRowCount())
+        return;
+    rows_[index] = makeRow(std::move(item));
+    dirty_ = true;
+}
+
+void BatchTableModel::markPending(int index, std::string_view state)
+{
+    if (index < 0 || index >= sourceRowCount())
+        return;
+    auto& row = rows_[index];
+    row.status = PendingStatus;
+    row.cells[StateColumn] = state;
+    const auto* errors = getArray(child(row.item, "report"), "errors");
+    row.cells[ErrorColumn] = errors ? errorMessages(*errors) : "";
+    dirty_ = true;
+}
+
+void BatchTableModel::settlePending(bool canceled, std::string_view error)
+{
+    for (auto& row : rows_) {
+        if (row.status != PendingStatus)
+            continue;
+        row.status = ErrorStatus;
+        row.cells[StateColumn] = canceled ? "Canceled" : "Failed";
+        if (!error.empty())
+            row.cells[ErrorColumn] = error;
+        dirty_ = true;
     }
 }
 
-BatchFilterProxyModel::BatchFilterProxyModel(QObject *parent)
-    : QSortFilterProxyModel(parent)
+bool BatchTableModel::hasPopulatedResults(const JsonUtil::Object& report)
 {
-    setDynamicSortFilter(true);
-    setSortCaseSensitivity(Qt::CaseInsensitive);
-    setFilterCaseSensitivity(Qt::CaseInsensitive);
+    return ReportView::hasPopulatedResults(report);
 }
 
-void BatchFilterProxyModel::setSearchText(const QString &text)
+bool BatchTableModel::needsRawFetch(const JsonUtil::Object& item)
 {
-    if (m_searchText == text)
+    const auto* sources = getArray(item, "raw_sources");
+    return getBoolOr(item, "raw_omitted") && getBoolOr(item, "raw_available")
+        && (!sources || sources->empty());
+}
+
+bool BatchTableModel::needsRawFetch(int index) const
+{
+    return needsRawFetch(itemAtSource(index));
+}
+
+void BatchTableModel::setRawSources(int index, JsonUtil::Array sources)
+{
+    if (index < 0 || index >= sourceRowCount())
         return;
-#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
-    beginFilterChange();
-    m_searchText = text;
-    endFilterChange(QSortFilterProxyModel::Direction::Rows);
-#else
-    m_searchText = text;
-    invalidateFilter();
-#endif
+    auto& item = rows_[index].item;
+    item["raw_sources"] = std::move(sources);
+    item["raw_omitted"] = false;
 }
 
-void BatchFilterProxyModel::setStatusFilter(int category)
+void BatchTableModel::setStatusFilter(int category)
 {
-    if (m_statusFilter == category)
+    if (statusFilter_ == category)
         return;
-#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
-    beginFilterChange();
-    m_statusFilter = category;
-    endFilterChange(QSortFilterProxyModel::Direction::Rows);
-#else
-    m_statusFilter = category;
-    invalidateFilter();
-#endif
+    statusFilter_ = category;
+    dirty_ = true;
 }
 
-bool BatchFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
+void BatchTableModel::setSearchText(std::string_view text)
 {
-    const QModelIndex state = sourceModel()->index(sourceRow, BatchTableModel::StateColumn, sourceParent);
-    if (m_statusFilter >= 0 && state.data(BatchTableModel::StatusCategoryRole).toInt() != m_statusFilter)
+    auto search = ReportView::caseFold(trimAscii(text));
+    if (search_ == search)
+        return;
+    search_ = std::move(search);
+    dirty_ = true;
+}
+
+void BatchTableModel::setSort(int column, bool ascending)
+{
+    if (column < 0 || column >= ColumnCount)
+        column = -1;
+    if (sortColumn_ == column && ascending_ == ascending)
+        return;
+    sortColumn_ = column;
+    ascending_ = ascending;
+    dirty_ = true;
+}
+
+bool BatchTableModel::matches(const Row& row) const
+{
+    if (statusFilter_ >= 0 && row.status != statusFilter_)
         return false;
-    if (m_searchText.trimmed().isEmpty())
+    if (search_.empty())
         return true;
-    const QString needle = m_searchText.trimmed();
-    for (const int column : {BatchTableModel::TargetColumn, BatchTableModel::RegistrarColumn, BatchTableModel::StackColumn}) {
-        const QModelIndex index = sourceModel()->index(sourceRow, column, sourceParent);
-        if (index.data().toString().contains(needle, Qt::CaseInsensitive))
+    for (int column : {TargetColumn, RegistrarColumn, StackColumn}) {
+        if (ReportView::caseFold(row.cells[column]).find(search_) != std::string::npos)
             return true;
     }
     return false;
 }
 
-bool BatchFilterProxyModel::lessThan(const QModelIndex &left, const QModelIndex &right) const
+void BatchTableModel::updateView() const
 {
-    const QVariant leftValue = sourceModel()->data(left);
-    const QVariant rightValue = sourceModel()->data(right);
-    if (leftValue.userType() == QMetaType::Int && rightValue.userType() == QMetaType::Int)
-        return leftValue.toInt() < rightValue.toInt();
-    return leftValue.toString().compare(rightValue.toString(), Qt::CaseInsensitive) < 0;
+    // Coalesce streaming updates until the next read. Sorting never moves source items.
+    if (!dirty_)
+        return;
+    visible_.clear();
+    reverse_.assign(rows_.size(), -1);
+    for (int index = 0; index < sourceRowCount(); ++index) {
+        if (matches(rows_[index]))
+            visible_.push_back(index);
+    }
+    if (sortColumn_ >= 0) {
+        std::vector<std::string> keys;
+        if (sortColumn_ != DnsRecordsColumn) {
+            keys.resize(rows_.size());
+            for (int index : visible_)
+                keys[index] = ReportView::caseFold(rows_[index].cells[sortColumn_]);
+        }
+        std::stable_sort(visible_.begin(), visible_.end(), [&](int left, int right) {
+            if (!ascending_)
+                std::swap(left, right);
+            if (sortColumn_ == DnsRecordsColumn)
+                return rows_[left].dnsCount < rows_[right].dnsCount;
+            return keys[left] < keys[right];
+        });
+    }
+    for (std::size_t row = 0; row < visible_.size(); ++row)
+        reverse_[visible_[row]] = static_cast<int>(row);
+    dirty_ = false;
+}
+
+int BatchTableModel::sourceRowCount() const
+{
+    return static_cast<int>(rows_.size());
+}
+
+int BatchTableModel::visibleRowCount() const
+{
+    updateView();
+    return static_cast<int>(visible_.size());
+}
+
+int BatchTableModel::sourceIndexForVisibleRow(int row) const
+{
+    return row >= 0 && row < visibleRowCount() ? visible_[row] : -1;
+}
+
+int BatchTableModel::visibleRowForSourceIndex(int index) const
+{
+    updateView();
+    return index >= 0 && index < sourceRowCount() ? reverse_[index] : -1;
+}
+
+std::string_view BatchTableModel::headerText(int column)
+{
+    static constexpr std::string_view labels[ColumnCount]{
+        "Target", "State", "Expiration", "Registrar", "DNS Records", "Stack", "Protocol", "Error"
+    };
+    return column >= 0 && column < ColumnCount ? labels[column] : std::string_view{};
+}
+
+std::string_view BatchTableModel::cellText(int visibleRow, int column) const
+{
+    const int index = sourceIndexForVisibleRow(visibleRow);
+    if (index < 0 || column < 0 || column >= ColumnCount)
+        return {};
+    return rows_[index].cells[column];
+}
+
+std::string_view BatchTableModel::cellTooltip(int visibleRow, int column) const
+{
+    const int index = sourceIndexForVisibleRow(visibleRow);
+    if (index < 0 || column != DnsRecordsColumn)
+        return {};
+    return rows_[index].tooltip;
+}
+
+const JsonUtil::Object& BatchTableModel::itemAtSource(int index) const
+{
+    static const JsonUtil::Object empty;
+    return index >= 0 && index < sourceRowCount() ? rows_[index].item : empty;
+}
+
+int BatchTableModel::count(StatusCategory status) const
+{
+    return static_cast<int>(std::ranges::count(rows_, status, &Row::status));
+}
+
+int BatchTableModel::errorCount() const
+{
+    return count(ErrorStatus);
+}
+
+int BatchTableModel::partialCount() const
+{
+    return count(PartialStatus);
+}
+
+int BatchTableModel::pendingCount() const
+{
+    return count(PendingStatus);
 }

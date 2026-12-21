@@ -6,15 +6,17 @@ pkgbase = whodis-gui
 	arch = x86_64
 	arch = aarch64
 	license = MIT
+	checkdepends = ttf-dejavu
 	makedepends = cmake
 	makedepends = git
 	makedepends = go
 	makedepends = ninja
 	depends = gcc-libs
 	depends = glibc
-	depends = qt6-base
 	options = !lto
 	source = whodis_@PKGVER@_source.tar.gz::https://github.com/Alex9001/whodis/releases/download/v@PKGVER@/whodis_@PKGVER@_source.tar.gz
+	source = git+https://github.com/cyberfracture/nuski.git#commit=14f6238c14a1d5ab24425b3115070999cc04b4ca
 	sha256sums = @SHA256@
+	sha256sums = SKIP
 
 pkgname = whodis-gui

@@ -25,7 +25,7 @@ The rendered outputs are:
 
 Inspect URLs and hashes, install from a clean package-manager environment, and
 confirm `whodis --version` before publishing them. These files install only the
-CLI, so Homebrew, Scoop, and Nix users do not unexpectedly pull Qt onto servers.
+CLI, keeping desktop dependencies off servers.
 
 WinGet and Flathub require manifests/review in their own upstream repositories.
 Prepare those submissions from the signed or checksum-verified v2 assets, but
@@ -33,12 +33,20 @@ do not claim availability until the upstream merge is live. AppStream metadata
 for the Linux GUI is maintained at
 `desktop/packaging/net.cyberbrand.whodis.metainfo.xml` and is validated in CI.
 
+## Desktop packages
+
+Release builds statically link the pinned Nuski C++20 libraries. The GUI
+uses Vulkan on Linux, Metal on macOS, and D3D12 on Windows with automatic
+software fallback. Packages need no GUI framework DLLs or plugins. Check
+that each bundle includes the private engine, `THIRD_PARTY_NOTICES.md`,
+`Unicode-3.0.txt`, and `Go-Licenses/MODULES.txt`.
+
 ## AppImage catalog and external updates
 
 Linux packages are built on Ubuntu 22.04 and named
 `whodis-gui-<version>-x86_64.AppImage` / `whodis-gui-<version>-aarch64.AppImage`.
 Each has a checksummed `.AppImage.zsync` sidecar and embedded
-`gh-releases-zsync|Alex9001|whodis|latest|whodis-gui-*-<architecture>.AppImage.zsync`
+`gh-releases-zsync|masterhej|whodis|latest|whodis-gui-*-<architecture>.AppImage.zsync`
 update information. Prereleases use their exact tag instead of `latest`, so they
 do not silently switch to the stable channel. Updates are performed by external
 AppImageUpdate-compatible tools, not by the Whodis application. Users of
@@ -50,9 +58,10 @@ older AppImage catalog workers. Before a release, update its release version and
 date alongside `.github/RELEASE_NOTES.md`. The release workflow validates both
 metadata files, update information and zsync reconstruction, packaged ELF symbol
 ceilings (GLIBC 2.35, GLIBCXX 3.4.30, CXXABI 1.3.13), dependency resolution,
-relocatable runtime paths, Ubuntu 22.04/24.04 visible startup with screenshots,
-and the pinned upstream AppImage catalog worker against
-the exact candidate bytes. These gates also run during non-publishing preflight.
+relocatable runtime paths, and startup with `--headless-audit`. It also checks
+X11 and Wayland startup, captures visible X11 windows on Ubuntu 22.04 and
+24.04, and runs the pinned upstream AppImage catalog worker against the exact
+candidate bytes. These gates also run during non-publishing preflight.
 
 The catalog gate only tests a local candidate; it does not submit Whodis to
 AppImageHub. Any later listing submission must use the published stable release

@@ -1,356 +1,425 @@
 #include "EngineClient.h"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QPointer>
-#include <QStandardPaths>
+#include "ChildProcess.h"
 
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <sstream>
 #include <utility>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#endif
+
 namespace {
+namespace fs = std::filesystem;
+using JsonUtil::Object;
+using JsonUtil::Value;
 constexpr int minimumProtocolVersion = 5;
 constexpr int preferredProtocolVersion = 6;
-constexpr int helloTimeoutMs = 15000;
-constexpr qsizetype maximumFrameBytes = 64 * 1024 * 1024;
-constexpr int maximumAutomaticRestarts = 3;
-constexpr qint64 restartWindowMs = 60000;
+constexpr std::size_t maximumFrameBytes = 64 * 1024 * 1024;
+constexpr std::size_t maximumAutomaticRestarts = 3;
+constexpr auto restartWindow = std::chrono::seconds(60);
+constexpr auto invalidData = "The Whodis engine returned invalid data.";
 
-QString executablePath(const QString &candidate)
+fs::path executablePath(const fs::path& candidate)
 {
-    const QFileInfo info(candidate);
-    if (candidate.isEmpty() || !info.isFile() || !info.isExecutable())
+    std::error_code error;
+    if (candidate.empty() || !fs::is_regular_file(candidate, error))
         return {};
-    return info.canonicalFilePath();
-}
+#ifndef _WIN32
+    if (access(candidate.c_str(), X_OK) != 0)
+        return {};
+#endif
+    return fs::canonical(candidate, error);
 }
 
-EngineClient::EngineClient(QObject *parent)
-    : QObject(parent)
+fs::path applicationDirectory()
 {
-    m_restartClock.start();
-    m_process.setProcessChannelMode(QProcess::SeparateChannels);
-    m_helloTimer.setSingleShot(true);
-    m_helloTimer.setInterval(helloTimeoutMs);
-    connect(&m_helloTimer, &QTimer::timeout, this, [this] {
-        stopEngine(tr("The Whodis engine did not complete its handshake."));
-    });
-    connect(&m_process, &QProcess::started, this, [this] {
-        if (!m_stopping)
-            request(QStringLiteral("hello"), {{QStringLiteral("protocol_version"), preferredProtocolVersion}});
-    });
-    connect(&m_process, &QProcess::readyReadStandardOutput, this, &EngineClient::readOutput);
-    connect(&m_process, &QProcess::readyReadStandardError, this, &EngineClient::readError);
-    connect(&m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, &EngineClient::processFinished);
-    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart)
-            stopEngine(tr("Could not start the Whodis engine: %1").arg(m_process.errorString()));
-        else if (error == QProcess::WriteError || error == QProcess::ReadError)
-            stopEngine(tr("Could not communicate with the Whodis engine: %1").arg(m_process.errorString()));
-    });
+#ifdef _WIN32
+    std::wstring buffer(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (!length || length >= buffer.size())
+        return {};
+    buffer.resize(length);
+    return fs::path(buffer).parent_path();
+#elif defined(__APPLE__)
+    std::error_code error;
+    std::uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string buffer(size, '\0');
+    if (_NSGetExecutablePath(buffer.data(), &size) != 0)
+        return {};
+    return fs::canonical(buffer.c_str(), error).parent_path();
+#else
+    std::error_code error;
+    return fs::read_symlink("/proc/self/exe", error).parent_path();
+#endif
 }
+
+#ifdef _WIN32
+std::wstring environmentVariable(const wchar_t* key)
+{
+    const DWORD size = GetEnvironmentVariableW(key, nullptr, 0);
+    if (!size)
+        return {};
+    std::wstring value(size, L'\0');
+    const DWORD length = GetEnvironmentVariableW(key, value.data(), size);
+    if (length >= size)
+        return {};
+    value.resize(length);
+    return value;
+}
+#endif
+
+fs::path locateEngine()
+{
+#ifdef _WIN32
+    const auto configured = environmentVariable(L"WHODIS_GUI_ENGINE");
+    const auto searchPath = environmentVariable(L"PATH");
+    constexpr auto separator = L';';
+    constexpr auto name = L"whodis-gui-engine.exe";
+#else
+    const auto* overridePath = std::getenv("WHODIS_GUI_ENGINE");
+    const auto* pathList = std::getenv("PATH");
+    const std::string configured = overridePath ? overridePath : "";
+    const std::string searchPath = pathList ? pathList : "";
+    constexpr auto separator = ':';
+    constexpr auto name = "whodis-gui-engine";
+#endif
+    if (auto path = executablePath(configured); !path.empty())
+        return path;
+
+    const auto app = applicationDirectory();
+    if (!app.empty()) {
+        for (const auto* dir : {".", "../Helpers", "../lib/whodis", "../libexec/whodis"}) {
+            if (auto path = executablePath(app / dir / name); !path.empty())
+                return path;
+        }
+    }
+    for (const auto* dir : {
+#if defined(__linux__) && defined(WHODIS_ENGINE_LIBEXEC_DIR)
+             WHODIS_ENGINE_LIBEXEC_DIR,
+#endif
+             "/usr/lib/whodis", "/usr/libexec/whodis"}) {
+        if (auto path = executablePath(fs::path(dir) / name); !path.empty())
+            return path;
+    }
+    if (!searchPath.empty()) {
+        std::basic_istringstream<fs::path::value_type> paths(searchPath);
+        fs::path::string_type dir;
+        while (std::getline(paths, dir, separator)) {
+            if (dir.empty())
+                continue;
+            if (auto path = executablePath(fs::path(dir) / name); !path.empty())
+                return path;
+        }
+    }
+    return {};
+}
+
+int helloProtocol(const Object& result)
+{
+    const double number = JsonUtil::getNumberOr(result, "protocol_version");
+    if (number < std::numeric_limits<int>::min() || number > std::numeric_limits<int>::max()
+        || std::trunc(number) != number)
+        return 0;
+    return static_cast<int>(number);
+}
+} // namespace
+
+EngineClient::EngineClient(nuski::EventLoop& loop) : loop_(loop) {}
 
 EngineClient::~EngineClient()
 {
-    if (m_process.state() == QProcess::NotRunning)
-        return;
-    disconnect(&m_process, nullptr, this, nullptr);
-    m_process.closeWriteChannel();
-    if (!m_process.waitForFinished(1000)) {
-        m_process.terminate();
-        if (!m_process.waitForFinished(500)) {
-            m_process.kill();
-            m_process.waitForFinished(500);
-        }
-    }
+    detachLifetime();
+    cancelHandshake();
+    connections_.clear();
+    child_.reset();
 }
 
 void EngineClient::start()
 {
-    if (m_process.state() != QProcess::NotRunning)
+    if (child_)
         return;
-    m_stopping = false;
-    m_protocolVersion = 0;
-    const QString engine = locateEngine();
-    if (engine.isEmpty()) {
-        stopEngine(tr("The private whodis-gui-engine executable could not be found."));
+    ++generation_;
+    const auto path = testEnginePath_ ? executablePath(*testEnginePath_) : locateEngine();
+    if (path.empty()) {
+        stopEngine("The private whodis-gui-engine executable could not be found.");
         return;
     }
-    m_helloTimer.start();
-    m_process.start(engine, {});
-}
-
-bool EngineClient::isReady() const
-{
-    return m_ready;
-}
-
-int EngineClient::protocolVersion() const
-{
-    return m_protocolVersion;
-}
-
-QString EngineClient::requestDataStatus()
-{
-    return request(QStringLiteral("data.status"));
-}
-
-QString EngineClient::requestDataRefresh(const QStringList &providers, const QJsonObject &networkPolicy)
-{
-    QJsonObject params;
-    if (!providers.isEmpty()) {
-        QJsonArray providerArray;
-        for (const QString &provider : providers)
-            providerArray.append(provider);
-        params.insert(QStringLiteral("providers"), providerArray);
+    child_ = std::make_unique<ChildProcess>(loop_);
+    connectChild();
+    std::string error;
+    if (!child_->start(path, error)) {
+        stopEngine("Could not start the Whodis engine: " + error);
+        return;
     }
-    if (!networkPolicy.isEmpty())
-        params.insert(QStringLiteral("network_policy"), networkPolicy);
-    return request(QStringLiteral("data.refresh"), params);
+    helloTimer_ = loop_.addTimer(handshakeTimeoutMs_, false,
+        [weak = nuski::WeakRef(*this), generation = generation_] {
+            weak.invoke([generation](EngineClient& self) {
+                if (self.generation_ == generation && !self.isReady())
+                    self.stopEngine("The Whodis engine did not complete its handshake.");
+            });
+        });
+    request("hello", {{"protocol_version", preferredProtocolVersion}});
 }
 
-QString EngineClient::requestDataImport(const QString &path, const QString &provider)
+void EngineClient::connectChild()
 {
-    return request(QStringLiteral("data.import"), {{QStringLiteral("path"), path},
-                                                   {QStringLiteral("provider"), provider}});
-}
-
-QString EngineClient::requestSnapshotList()
-{
-    return request(QStringLiteral("snapshot.list"));
-}
-
-QString EngineClient::requestSnapshotSave(const QString &token, const QString &label)
-{
-    return request(QStringLiteral("snapshot.save"), {{QStringLiteral("token"), token},
-                                                     {QStringLiteral("label"), label}});
-}
-
-QString EngineClient::requestSnapshotShow(const QString &reference)
-{
-    return request(QStringLiteral("snapshot.show"), {{QStringLiteral("reference"), reference}});
-}
-
-QString EngineClient::requestSnapshotRemove(const QString &reference)
-{
-    return request(QStringLiteral("snapshot.remove"), {{QStringLiteral("reference"), reference}});
-}
-
-QString EngineClient::requestDiff(const QJsonObject &params)
-{
-    return request(QStringLiteral("diff.run"), params);
-}
-
-QString EngineClient::requestCheck(const QJsonObject &params)
-{
-    return request(QStringLiteral("check.run"), params);
-}
-
-QString EngineClient::request(const QString &method, const QJsonObject &params)
-{
-    const QString id = QString::number(++m_nextId);
-    m_methods.insert(id, method);
-    QJsonObject message{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
-                        {QStringLiteral("id"), id},
-                        {QStringLiteral("method"), method}};
-    if (!params.isEmpty())
-        message.insert(QStringLiteral("params"), params);
-    QByteArray frame = QJsonDocument(message).toJson(QJsonDocument::Compact);
-    frame.append('\n');
-    QTimer::singleShot(0, this, [this, id, frame = std::move(frame)] {
-        if (!m_methods.contains(id))
-            return;
-        if (m_stopping || m_process.state() != QProcess::Running) {
-            const QString method = m_methods.take(id);
-            emit requestFailed(id, method, tr("The Whodis engine is not running."));
-            return;
-        }
-        if (m_process.write(frame) != frame.size())
-            stopEngine(tr("Could not write to the Whodis engine."));
+    auto connect = [this, generation = generation_](auto& signal, auto callback) {
+        connections_.push_back(signal.connect(nuski::WeakRef(*this),
+            [generation, callback](EngineClient& self, const auto&... args) {
+                if (self.generation_ == generation)
+                    std::invoke(callback, self, args...);
+            }));
+    };
+    connect(child_->standardOutput, &EngineClient::readOutput);
+    connect(child_->standardError, [](EngineClient&, std::string_view chunk) {
+        const auto diagnostics = JsonUtil::trimAscii(chunk);
+        if (!diagnostics.empty())
+            std::cerr << "whodis-gui-engine: " << diagnostics << '\n';
     });
+    connect(child_->communicationError, [](EngineClient& self, const std::string& error) {
+        self.stopEngine("Could not communicate with the Whodis engine: " + error);
+    });
+    connect(child_->finished, &EngineClient::processFinished);
+}
+
+void EngineClient::cancelHandshake()
+{
+    if (helloTimer_)
+        loop_.cancelTimer(std::exchange(helloTimer_, 0));
+}
+
+std::string EngineClient::requestDataStatus()
+{
+    return request("data.status");
+}
+
+std::string EngineClient::requestDataRefresh(const std::vector<std::string>& providers,
+                                             const Object& networkPolicy)
+{
+    Object params;
+    if (!providers.empty())
+        params.emplace("providers", JsonUtil::makeStringArray(providers));
+    if (!networkPolicy.empty())
+        params.emplace("network_policy", networkPolicy);
+    return request("data.refresh", params);
+}
+
+std::string EngineClient::requestDataImport(const std::string& path, const std::string& provider)
+{
+    return request("data.import", {{"path", path}, {"provider", provider}});
+}
+
+std::string EngineClient::requestSnapshotList()
+{
+    return request("snapshot.list");
+}
+
+std::string EngineClient::requestSnapshotSave(const std::string& token, const std::string& label)
+{
+    return request("snapshot.save", {{"token", token}, {"label", label}});
+}
+
+std::string EngineClient::requestSnapshotShow(const std::string& reference)
+{
+    return request("snapshot.show", {{"reference", reference}});
+}
+
+std::string EngineClient::requestSnapshotRemove(const std::string& reference)
+{
+    return request("snapshot.remove", {{"reference", reference}});
+}
+
+std::string EngineClient::requestDiff(const Object& params)
+{
+    return request("diff.run", params);
+}
+
+std::string EngineClient::requestCheck(const Object& params)
+{
+    return request("check.run", params);
+}
+
+void EngineClient::cancel(const std::string& requestId)
+{
+    request("cancel", {{"request_id", requestId}});
+}
+
+std::string EngineClient::request(const std::string& method, const Object& params)
+{
+    const auto id = std::to_string(++nextId_);
+    Object message{{"jsonrpc", "2.0"}, {"id", id}, {"method", method}};
+    if (!params.empty())
+        message.emplace("params", params);
+    auto frame = Value(std::move(message)).serialize();
+    frame += '\n';
+    methods_.emplace(id, method);
+    loop_.post(nuski::WeakRef(*this),
+        [generation = generation_, id, frame = std::move(frame)](EngineClient& self) mutable {
+            if (!self.methods_.contains(id))
+                return;
+            if (self.generation_ != generation || !self.child_) {
+                const auto pending = self.methods_.extract(id);
+                self.requestFailed.emit(id, pending.mapped(), "The Whodis engine is not running.");
+                return;
+            }
+            // A closed pipe has a pending exit or communication error. Let
+            // that event resolve the requests after the final output drains.
+            if (!self.child_->write(std::move(frame)) && !self.child_->inputClosed())
+                self.stopEngine("Could not write to the Whodis engine.");
+        });
     return id;
 }
 
-void EngineClient::cancel(const QString &requestId)
+void EngineClient::readOutput(std::string_view chunk)
 {
-    request(QStringLiteral("cancel"), {{QStringLiteral("request_id"), requestId}});
-}
-
-QString EngineClient::locateEngine() const
-{
-    const QString configured = executablePath(qEnvironmentVariable("WHODIS_GUI_ENGINE"));
-    if (!configured.isEmpty())
-        return configured;
-
-    const QDir appDirectory(QCoreApplication::applicationDirPath());
-#ifdef Q_OS_WIN
-    const QString executableName = QStringLiteral("whodis-gui-engine.exe");
-#else
-    const QString executableName = QStringLiteral("whodis-gui-engine");
-#endif
-    const QStringList candidates{
-        appDirectory.filePath(executableName),
-        appDirectory.filePath(QStringLiteral("../Helpers/") + executableName),
-        appDirectory.filePath(QStringLiteral("../lib/whodis/") + executableName),
-        appDirectory.filePath(QStringLiteral("../libexec/whodis/") + executableName),
-#if defined(Q_OS_LINUX) && defined(WHODIS_ENGINE_LIBEXEC_DIR)
-        QDir(QStringLiteral(WHODIS_ENGINE_LIBEXEC_DIR)).filePath(executableName),
-#endif
-        QStringLiteral("/usr/lib/whodis/") + executableName,
-        QStringLiteral("/usr/libexec/whodis/") + executableName,
-    };
-    for (const QString &candidate : candidates) {
-        const QString path = executablePath(candidate);
-        if (!path.isEmpty())
-            return path;
-    }
-    return executablePath(QStandardPaths::findExecutable(executableName));
-}
-
-void EngineClient::readOutput()
-{
-    const QPointer<EngineClient> guard(this);
-    while (!m_stopping && m_process.bytesAvailable() > 0) {
-        const QByteArray chunk = m_process.read(64 * 1024);
-        if (chunk.isEmpty())
+    const nuski::WeakRef guard(*this);
+    const auto generation = generation_;
+    while (!chunk.empty()) {
+        const auto newline = chunk.find('\n');
+        const auto part = chunk.substr(0, newline);
+        if (part.size() > maximumFrameBytes - output_.size()) {
+            stopEngine("The Whodis engine returned a response that was too large.");
             return;
-        qsizetype offset = 0;
-        while (offset < chunk.size()) {
-            const qsizetype newline = chunk.indexOf('\n', offset);
-            const qsizetype end = newline < 0 ? chunk.size() : newline;
-            if (end - offset > maximumFrameBytes - m_outputBuffer.size()) {
-                stopEngine(tr("The Whodis engine returned a response that was too large."));
-                return;
-            }
-            m_outputBuffer.append(chunk.constData() + offset, end - offset);
-            if (newline < 0)
-                break;
-            offset = newline + 1;
-            const QByteArray line = std::exchange(m_outputBuffer, {}).trimmed();
-            if (!line.isEmpty())
-                processLine(line);
-            if (!guard || m_stopping)
-                return;
         }
+        output_.append(part);
+        if (newline == std::string_view::npos)
+            return;
+        chunk.remove_prefix(newline + 1);
+        const auto line = JsonUtil::trimAscii(std::exchange(output_, {}));
+        if (!line.empty())
+            processLine(line);
+        if (!guard.alive() || generation != generation_)
+            return;
     }
 }
 
-void EngineClient::readError()
+void EngineClient::processLine(std::string_view line)
 {
-    const QByteArray diagnostics = m_process.readAllStandardError().trimmed();
-    if (!diagnostics.isEmpty())
-        qWarning("whodis-gui-engine: %s", diagnostics.constData());
+    const auto message = JsonUtil::parseObject(line);
+    if (!message || JsonUtil::getString(*message, "jsonrpc") != "2.0") {
+        stopEngine(invalidData);
+        return;
+    }
+    if (!message->contains("method")) {
+        processResponse(*message);
+        return;
+    }
+    const auto method = JsonUtil::getString(*message, "method");
+    const auto* params = JsonUtil::getObject(*message, "params");
+    if (!params || message->contains("id") || message->contains("result") || message->contains("error")) {
+        stopEngine(invalidData);
+        return;
+    }
+    if (method == "progress")
+        progressReceived.emit(*params);
+    else if (method == "item")
+        itemReceived.emit(*params);
+    else
+        stopEngine(invalidData);
+}
+
+void EngineClient::processResponse(const Object& message)
+{
+    const auto id = JsonUtil::getStringOr(message, "id");
+    const auto* result = JsonUtil::find(message, "result");
+    const auto* error = JsonUtil::getObject(message, "error");
+    const auto reason = error ? JsonUtil::getString(*error, "message") : std::nullopt;
+    if (!methods_.contains(id) || message.contains("params")
+        || (message.contains("error") ? result || !reason : !result || !JsonUtil::isObject(*result))) {
+        stopEngine(invalidData);
+        return;
+    }
+
+    const auto method = methods_.at(id);
+    if (method == "hello") {
+        if (reason) {
+            stopEngine(*reason);
+            return;
+        }
+        const nuski::WeakRef guard(*this);
+        const auto generation = generation_;
+        processHello(id, *JsonUtil::asObject(*result));
+        if (!guard.alive() || generation != generation_)
+            return;
+    } else {
+        methods_.erase(id);
+    }
+    if (reason)
+        requestFailed.emit(id, method, *reason);
+    else
+        responseReceived.emit(id, method, *result);
+}
+
+void EngineClient::processHello(const std::string& id, const Object& result)
+{
+    const int version = helloProtocol(result);
+    if (version < minimumProtocolVersion || version > preferredProtocolVersion) {
+        stopEngine("GUI protocols 5\xE2\x80\x93" "6 are incompatible with engine protocol "
+                   + std::to_string(version) + ".");
+        return;
+    }
+    protocolVersion_ = version;
+    cancelHandshake();
+    pruneRestartHistory();
+    methods_.erase(id);
+    const auto* providers = JsonUtil::getArray(result, "investigation_link_providers");
+    const JsonUtil::Array empty;
+    engineReady.emit(JsonUtil::getStringOr(result, "engine_version"), version, providers ? *providers : empty);
 }
 
 void EngineClient::pruneRestartHistory()
 {
-    const qint64 nowMs = m_restartClock.elapsed();
-    while (!m_restartTimestampsMs.isEmpty() && nowMs - m_restartTimestampsMs.first() >= restartWindowMs)
-        m_restartTimestampsMs.removeFirst();
+    const auto now = loop_.now();
+    while (!restarts_.empty() && now - restarts_.front() >= restartWindow)
+        restarts_.pop_front();
 }
 
-bool EngineClient::recordAutomaticRestart()
+void EngineClient::processFinished(int exitCode, bool crashed)
 {
     pruneRestartHistory();
-    if (m_restartTimestampsMs.size() >= maximumAutomaticRestarts)
-        return false;
-    m_restartTimestampsMs.append(m_restartClock.elapsed());
-    return true;
+    const bool restart = restarts_.size() < maximumAutomaticRestarts;
+    if (restart)
+        restarts_.push_back(loop_.now());
+    stopEngine(crashed ? "The Whodis engine crashed."
+                       : "The Whodis engine exited with code " + std::to_string(exitCode) + ".",
+               restart);
 }
 
-void EngineClient::processFinished(int exitCode, QProcess::ExitStatus status)
+void EngineClient::stopEngine(std::string message, bool restart)
 {
-    if (m_stopping)
+    const auto generation = ++generation_;
+    protocolVersion_ = 0;
+    cancelHandshake();
+    connections_.clear();
+    if (child_)
+        child_->kill();
+    child_.reset();
+    const auto pending = std::exchange(methods_, {});
+    output_ = {};
+    const nuski::WeakRef guard(*this);
+    for (const auto& [id, method] : pending) {
+        requestFailed.emit(id, method, message);
+        if (!guard.alive())
+            return;
+    }
+    if (generation != generation_)
         return;
-    const QString message = status == QProcess::CrashExit
-        ? tr("The Whodis engine crashed.")
-        : tr("The Whodis engine exited with code %1.").arg(exitCode);
-    const bool restart = recordAutomaticRestart();
-    const QPointer<EngineClient> guard(this);
-    stopEngine(message);
-    if (guard && restart)
+    engineUnavailable.emit(message);
+    if (guard.alive() && generation == generation_ && restart)
         start();
-}
-
-void EngineClient::processLine(const QByteArray &line)
-{
-    const QJsonObject message = QJsonDocument::fromJson(line).object();
-    const QString invalidData = tr("The Whodis engine returned invalid data.");
-    if (message.value(QStringLiteral("jsonrpc")).toString() != QStringLiteral("2.0")) {
-        stopEngine(invalidData);
-        return;
-    }
-    const QJsonValue params = message.value(QStringLiteral("params"));
-    const QString notificationMethod = message.value(QStringLiteral("method")).toString();
-    if (notificationMethod == QStringLiteral("progress") && params.isObject()) {
-        emit progressReceived(params.toObject());
-        return;
-    }
-    if (notificationMethod == QStringLiteral("item") && params.isObject()) {
-        emit itemReceived(params.toObject());
-        return;
-    }
-    const QString id = message.value(QStringLiteral("id")).toString();
-    const QJsonValue result = message.value(QStringLiteral("result"));
-    const QJsonValue error = message.value(QStringLiteral("error"));
-    const QJsonValue errorMessage = error.toObject().value(QStringLiteral("message"));
-    if (!m_methods.contains(id) || (error.isUndefined() ? !result.isObject()
-                                                       : !result.isUndefined() || !errorMessage.isString())) {
-        stopEngine(invalidData);
-        return;
-    }
-    const QString method = m_methods.value(id);
-    const QPointer<EngineClient> guard(this);
-    if (method == QStringLiteral("hello")) {
-        if (!error.isUndefined()) {
-            stopEngine(errorMessage.toString());
-            return;
-        }
-        const QJsonObject hello = result.toObject();
-        const int protocolVersion = hello.value(QStringLiteral("protocol_version")).toInt();
-        if (protocolVersion < minimumProtocolVersion || protocolVersion > preferredProtocolVersion) {
-            stopEngine(tr("GUI protocols %1–%2 are incompatible with engine protocol %3.")
-                           .arg(minimumProtocolVersion).arg(preferredProtocolVersion).arg(protocolVersion));
-            return;
-        }
-        m_protocolVersion = protocolVersion;
-        m_helloTimer.stop();
-        m_ready = true;
-        pruneRestartHistory();
-        m_methods.remove(id);
-        emit engineReady(hello.value(QStringLiteral("engine_version")).toString(), protocolVersion,
-                         hello.value(QStringLiteral("investigation_link_providers")).toArray());
-    } else {
-        m_methods.remove(id);
-    }
-    if (!guard)
-        return;
-    if (error.isUndefined())
-        emit responseReceived(id, method, result);
-    else
-        emit requestFailed(id, method, errorMessage.toString());
-}
-
-void EngineClient::stopEngine(const QString &message)
-{
-    if (m_stopping)
-        return;
-    m_stopping = true;
-    m_ready = false;
-    m_protocolVersion = 0;
-    m_helloTimer.stop();
-    const auto pending = std::exchange(m_methods, {});
-    m_outputBuffer.clear();
-    if (m_process.state() != QProcess::NotRunning)
-        m_process.kill();
-    const QPointer<EngineClient> guard(this);
-    for (auto iterator = pending.constBegin(); iterator != pending.constEnd(); ++iterator) {
-        emit requestFailed(iterator.key(), iterator.value(), message);
-        if (!guard)
-            return;
-    }
-    emit engineUnavailable(message);
 }

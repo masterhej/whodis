@@ -29,7 +29,7 @@
   <a href="https://github.com/masterhej/whodis/releases/latest">Download</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-v26">What's new</a> ·
+  <a href="#whats-new-in-v27">What's new</a> ·
   <a href="#native-desktop-workbench">Desktop app</a> ·
   <a href="#go-sdk-and-report-schema">Go SDK</a> ·
   <a href="https://github.com/masterhej/whodis/issues">Issues</a>
@@ -44,11 +44,11 @@
   </tr>
   <tr>
     <td><img src="docs/whodis-cli.png" alt="Whodis terminal dashboard showing an automatic RDAP lookup for cyberbrand.net"></td>
-    <td><img src="docs/whodis-gui-registration.png" alt="Whodis v2.6 native Qt 6 desktop multi-tab overview with synthetic example.com data"></td>
+    <td><img src="docs/whodis-gui-registration.png" alt="Whodis v2.7.0 in dark mode showing the registration overview for example.com in the Nuski workbench"></td>
   </tr>
   <tr>
     <td>Fast in shells, scripts, SSH sessions, CI pipelines, and servers.</td>
-    <td>Multi-tab Qt 6 workbench on Linux, Windows, and macOS.</td>
+    <td>Multi-tab Nuski workbench on Linux, Windows, and macOS.</td>
   </tr>
 </table>
 
@@ -62,26 +62,35 @@ need the whole story.
 
 - **[Watch the 64-second v2.6 real-footage showcase (1080p60)](https://github.com/masterhej/whodis/releases/download/v2.6.0/Whodis-Showcase-1080p60.mp4)**
   ([9:16 vertical reel](https://github.com/masterhej/whodis/releases/download/v2.6.0/Whodis-Showcase-9x16-1080x1920-60fps.mp4))
-  — real CLI captures and live Qt 6 desktop walkthroughs covering automatic
+  — real CLI captures and live desktop walkthroughs covering automatic
   RDAP/DNSSEC, deep diagnostics, technology evidence, side-by-side tab
   comparison, `Ctrl+K` Command Palette, streaming batch, offline pivoting, and
   evidence bundles.
 - **[Compact 14-second in-repo demo](docs/media/whodis-demo-14s.mp4)** —
   [video provenance and music license](docs/media/whodis-demo-14s.md).
 
-## What's new in v2.6
+## What's new in v2.7
 
-Whodis v2.6 introduces **Report Schema v6**, **Desktop Engine Protocol v6**,
-cryptographic DNSSEC denial proofs, deeper email/TLS/web diagnostics, offline
-pivoting, evidence bundles, and a multi-tab Qt 6 workbench:
+Whodis v2.7.0 replaces Qt 6 with **Nuski v0.1.0** for the native C++20
+desktop workbench. Nuski links statically, so packages need no Qt runtime
+DLLs or plugins. GPU rendering uses Vulkan on Linux, Metal on macOS, and
+D3D12 on Windows, with automatic software fallback. Run
+`whodis-gui --headless-audit` to check UI startup without a display.
 
-| Area | Highlights |
-|---|---|
-| **DNSSEC & Delegation** | Local cryptographic **NSEC and NSEC3** NXDOMAIN/NODATA validation against embedded IANA root anchors, **RDAP ↔ DNS DS/CDS** consistency cross-checks, **IPv4/IPv6 root delegation health**, and shared **TCP/DoT/DoQ connection pools** |
-| **Deep Diagnostics** | Bounded **recursive SPF** evaluation (10-lookup RFC 7208 tree + void-lookup count), **DMARC** external reporting auth, **MTA-STS**, **DANE TLSA** rollover & match checks, **TLS certificate metadata even on chain/hostname failure** + **OCSP/SCT**, RFC 9116 **`security.txt`**, and **FCrDNS** |
-| **Opt-in Attribution & Enrichers** | Default-OFF **Cloud/CDN IP ranges** (`--cloud-ranges`, `whodis data status\|refresh\|import`) plus explicit **`--enrich rpki,ct,otx`** (RIPEstat RPKI ROAs, crt.sh Certificate Transparency, AlienVault OTX) |
-| **Investigative CLI** | **`whodis explain` / `--why`** finding explanations, **`whodis pivot`** offline relationship clustering, **`-F`** dot-path projections, **`--bundle <dir\|zip>`** SHA-256 evidence packages, **`--redact`** privacy export, and **`--resume`** streaming batches |
-| **Multi-Tab Qt 6 Workbench** | Tabs + **Back/Forward** history, **inline DNS Query bar**, **`Ctrl+K` Command Palette**, **Side-by-Side Tab Comparison**, **Snapshots / Diff / Policy Check** dialogs, and streaming **Batch Lookup** with search, status filters, and privacy-redacted export |
+- **Workbench chrome** pairs native window icons and negotiated system title
+  bars with tactile controls and framed modal dialogs. Focus rings appear
+  during keyboard navigation and hide on pointer clicks.
+- **Native desktop menus** show right-aligned shortcuts. Submenu corridors
+  keep menus open as you move the pointer diagonally into a submenu.
+- **Monospace text** keeps raw responses, policy YAML, batch input, and Help
+  code examples aligned.
+- **WHOIS and networking** now preserve registry data when a WHOIS referral
+  fails, extract registrar and organization abuse contacts as structured
+  entities, and filter public NAT64 addresses from dual-stack selection.
+
+The [v2.6 release](https://github.com/masterhej/whodis/releases/tag/v2.6.0)
+introduced Report Schema v6, Desktop Engine Protocol v6, DNSSEC denial proofs,
+expanded diagnostics, offline pivots, evidence bundles, and multi-tab workflows.
 
 ## One target. The answer you need
 
@@ -166,10 +175,15 @@ clustering, and change tracking without making the simple lookup complicated.
 ## Native desktop workbench
 
 The CLI stays small for shells, scripts, SSH sessions, and servers. The
-separately packaged native Qt 6 desktop application exposes the same engine
+separately packaged native desktop application exposes the same engine
 through a multi-tab workbench with an inline DNS Query strip, `Ctrl+K` Command
 Palette, Side-by-Side Tab Comparison, Snapshots/Diff/Policy Check dialogs, and
 a streaming Batch Lookup window.
+
+All seven desktop screenshots show the native Nuski workbench in Whodis v2.7.0,
+captured on 2026-12-20 in dark mode at 2× scale. They use synthetic
+RFC 2606 / RFC 5737 / RFC 3849 documentation data.
+[See how the screenshots were captured](docs/screenshots.md).
 
 <table>
   <tr>
@@ -177,34 +191,29 @@ a streaming Batch Lookup window.
     <th width="50%">Findings &amp; deep diagnostics</th>
   </tr>
   <tr>
-    <td><img src="docs/whodis-gui-dns.png" alt="Whodis DNS view with expanded inline DNS Query bar and synthetic example.com records"></td>
-    <td><img src="docs/whodis-gui-diagnose.png" alt="Whodis Findings view showing synthetic DNSSEC NSEC3, delegation, TLS 1.3 OCSP/SCT, SPF, DMARC, DANE TLSA, and security.txt checks"></td>
+    <td><img src="docs/whodis-gui-dns.png" alt="Inline DNS Query bar above the DNS records for example.com"></td>
+    <td><img src="docs/whodis-gui-diagnose.png" alt="Findings tab with DNSSEC, delegation, TLS, and mail checks"></td>
   </tr>
 </table>
 
 <table>
   <tr>
-    <th width="50%">Technology &amp; cloud-range evidence</th>
+    <th width="50%">Technology stack and supporting evidence</th>
     <th width="50%">Local research pivots</th>
   </tr>
   <tr>
-    <td><img src="docs/whodis-gui-investigate.png" alt="Whodis Stack master/detail view with synthetic technology and opt-in cloud-range evidence"></td>
-    <td><img src="docs/whodis-gui-research.png" alt="Whodis Research view grouped by domain, IPv4, and IPv6 with local manual pivot links"></td>
+    <td><img src="docs/whodis-gui-investigate.png" alt="Stack tab with evidence for the selected technology below the list of detected components"></td>
+    <td><img src="docs/whodis-gui-research.png" alt="Research links grouped by domain, IPv4 address, and IPv6 address"></td>
   </tr>
 </table>
 
-<p align="center"><strong>Side-by-side tab comparison</strong> · Highlight Registration, Expiration, DNSSEC, Nameservers, DNS, and Stack diffs across open tabs</p>
+<p align="center"><strong>Side-by-side tab comparison</strong> · Compare registration, DNS, and technology across two open tabs</p>
 
-![Whodis Side-by-Side Tab Comparison comparing example.com and example.org](docs/whodis-gui-compare.png)
+![Comparison dialog highlighting differences between example.com and example.org](docs/whodis-gui-compare.png)
 
-<p align="center"><strong>Streaming batch workbench</strong> · Live filtering, retry-failed, and privacy-redacted export in one run</p>
+<p align="center"><strong>Streaming batch workbench</strong> · Filter live results, retry failed lookups, and redact personal details on export</p>
 
-![Whodis streaming batch lookup showing six synthetic domain checks with search, status filter, and privacy-redact export](docs/whodis-gui-batch.png)
-
-The seven native screenshots were refreshed on 2026-12-19 for Whodis v2.6.0.
-They are genuine Qt 6.12.1 widget captures at 2× display scale using synthetic
-RFC 2606 / RFC 5737 / RFC 3849 documentation data, not live lookup results.
-[Capture provenance details](docs/screenshots.md).
+![Batch lookup window with domain results, a search field, and a status filter](docs/whodis-gui-batch.png)
 
 The GUI and every terminal renderer consume the same normalized Schema v6
 report. Long registry notices are deduplicated and summarized; `--details`
@@ -215,7 +224,7 @@ expands them.
 Whodis releases two independent applications from one codebase:
 
 - `whodis` is the small, pure-Go CLI for shells, scripts, SSH sessions, and servers.
-- `whodis-gui` is the native Qt 6 desktop app. It bundles a private Whodis
+- `whodis-gui` is the native Nuski desktop app. It bundles a private Whodis
   engine and does not require the CLI on `PATH`.
 
 ### Linux and macOS CLI
@@ -724,8 +733,9 @@ go -C v2 run ./cmd/whodis example.com
 The Go module uses the standard `v2/` major-version directory. Its public
 module path remains `github.com/Alex9001/whodis/v2`.
 
-The desktop build additionally needs CMake, Ninja, Qt 6 Core/Gui/Widgets/Test,
-and a C++17 compiler; source builds require Go 1.26 or newer. With Clang and
+Source builds require Go 1.26 or newer. The desktop build also needs Git,
+CMake, Ninja, and a C++20 compiler for the app and pinned Nuski libraries.
+Run `whodis-gui --headless-audit` to check startup without a display. With Clang and
 Clang-Tidy installed, `scripts/check-complexity.sh all` enforces the Go and C++
 complexity regression guardrails used by CI. See
 [desktop/README.md](desktop/README.md). Tests use fixtures and in-memory
@@ -737,7 +747,7 @@ Linux AppImages on Ubuntu 22.04 and 24.04 (X11, Wayland, and upstream AppImage
 catalog), tests Windows NSIS fresh installs and upgrades, generates
 staged-content SBOMs and SHA-256 checksums, attests the exact release bytes via
 GitHub build provenance, and only then publishes them. Releases remain split
-into CLI and GUI assets so a server never needs to install Qt.
+into CLI and GUI assets so servers can install just the CLI.
 
 ## Boundaries and honest limitations
 

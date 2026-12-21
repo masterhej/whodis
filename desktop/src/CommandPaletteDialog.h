@@ -1,23 +1,22 @@
 #pragma once
 
-#include <QDialog>
 #include <functional>
+#include <string>
+#include <vector>
 
-class QLineEdit;
-class QListWidget;
+#include <nuski/ui/overlays.h>
 
-class CommandPaletteDialog final : public QDialog
-{
-    Q_OBJECT
+class CommandPaletteDialog final {
 public:
-    explicit CommandPaletteDialog(QWidget *parent = nullptr);
-    void addCommand(const QString &label, std::function<void()> execute, bool enabled = true);
-    void run();
+    void addCommand(std::string label, std::function<void()> execute, bool enabled = true);
+    nuski::ui::ModalDialog& run(nuski::ui::OverlayStack&, nuski::ui::UiContext&) const;
 
 private:
-    bool eventFilter(QObject *watched, QEvent *event) override;
-    void filter(const QString &text);
-    QLineEdit *m_query;
-    QListWidget *m_list;
-    QList<std::function<void()>> m_commands;
+    struct Command {
+        std::string label;
+        std::function<void()> execute;
+        bool enabled;
+    };
+    class Palette;
+    std::vector<Command> commands_;
 };

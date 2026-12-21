@@ -7,7 +7,7 @@ on:
       version:
         description: Version identity used by non-publishing preflight packages
         required: true
-        default: 2.6.0
+        default: 2.7.0
       publish:
         description: Publish verified assets to GitHub Releases (requires a pushed v-tag)
         required: true
@@ -51,12 +51,10 @@ jobs:
             arch: amd64
             tool_arch: x86_64
             linuxdeploy_sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
-            qt_plugin_sha256: cfc1055b2b9dbc08412b579f20990b7b41a17b61beaa5847dc9477c96c9e9617
           - runner: ubuntu-22.04-arm
             arch: arm64
             tool_arch: aarch64
             linuxdeploy_sha256: 620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
-            qt_plugin_sha256: d5b5a9020065cefda8c7af7c9500f686b23640eac50c88201a81752c6ee2e49c
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,21 +65,16 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build qt6-base-dev qt6-tools-dev-tools qt6-wayland libgl1-mesa-dev libfuse2 file weston xauth xvfb desktop-file-utils appstream zsync
+          sudo apt-get install -y cmake ninja-build fonts-dejavu-core libfuse2 file weston xauth xvfb desktop-file-utils appstream zsync
       - name: Install linuxdeploy
         env:
           LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy_sha256 }}
-          QT_PLUGIN_SHA256: ${{ matrix.qt_plugin_sha256 }}
         run: |
           curl --fail --location --retry 3 --retry-all-errors \
             --output linuxdeploy \
             "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${{ matrix.tool_arch }}.AppImage"
-          curl --fail --location --retry 3 --retry-all-errors \
-            --output linuxdeploy-plugin-qt \
-            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-${{ matrix.tool_arch }}.AppImage"
           printf '%s  %s\n' "$LINUXDEPLOY_SHA256" linuxdeploy | sha256sum --check --strict
-          printf '%s  %s\n' "$QT_PLUGIN_SHA256" linuxdeploy-plugin-qt | sha256sum --check --strict
-          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          chmod +x linuxdeploy
       - name: Install pinned Syft
         uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
         with:
@@ -89,7 +82,6 @@ jobs:
       - name: Build AppImage
         env:
           LINUXDEPLOY: ${{ github.workspace }}/linuxdeploy
-          QMAKE: qmake6
         run: |
           mkdir -p release-assets
           scripts/package-gui-linux.sh "$WHODIS_BUILD_VERSION" build-gui release-assets
@@ -98,7 +90,6 @@ jobs:
           jq --exit-status '.packages | length >= 10' \
             "release-assets/whodis-gui_linux_${{ matrix.arch }}.sbom.json"
           grep -qi whodis "release-assets/whodis-gui_linux_${{ matrix.arch }}.sbom.json"
-          find build-gui/AppDir -type f -iname '*Qt6Core*' -print -quit | grep -q .
       - name: Smoke-test packaged AppImage on X11 and Wayland
         shell: bash
         run: |
@@ -121,7 +112,7 @@ jobs:
 
           expect_running X11 xvfb-run -a \
             timeout --signal=TERM --kill-after=3s 8s \
-            env APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=xcb "$appimage"
+            env -u WAYLAND_DISPLAY APPIMAGE_EXTRACT_AND_RUN=1 "$appimage"
 
           wayland_runtime=$(mktemp -d)
           chmod 0700 "$wayland_runtime"
@@ -155,10 +146,9 @@ jobs:
 
           expect_running Wayland \
             timeout --signal=TERM --kill-after=3s 8s \
-            env APPIMAGE_EXTRACT_AND_RUN=1 \
+            env -u DISPLAY APPIMAGE_EXTRACT_AND_RUN=1 \
             XDG_RUNTIME_DIR="$wayland_runtime" \
             WAYLAND_DISPLAY=wayland-whodis \
-            QT_QPA_PLATFORM=wayland \
             "$appimage"
 
           cleanup_weston
@@ -178,11 +168,9 @@ jobs:
         include:
           - runner: windows-latest
             arch: amd64
-            qt_arch: win64_msvc2022_64
             msvc_arch: x64
           - runner: windows-11-arm
             arch: arm64
-            qt_arch: win64_msvc2022_arm64
             msvc_arch: amd64_arm64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -194,11 +182,6 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: ${{ matrix.msvc_arch }}
-      - uses: jurplel/install-qt-action@a9c63c7c123f3069cff414e7e482d95dfa9d8125 # v4.4.1
-        with:
-          version: '6.10.2'
-          arch: ${{ matrix.qt_arch }}
-          cache: true
       - name: Install pinned Syft
         uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
         with:
@@ -224,11 +207,6 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: v2/go.sum
-      - uses: jurplel/install-qt-action@a9c63c7c123f3069cff414e7e482d95dfa9d8125 # v4.4.1
-        with:
-          version: '6.10.2'
-          arch: clang_64
-          cache: true
       - name: Install pinned Syft
         uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
         with:
@@ -255,36 +233,39 @@ jobs:
           cmake -S desktop -B build-gui -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES='x86_64;arm64' \
+            -DWHODIS_REQUIRE_PINNED_NUSKI=ON \
             -DWHODIS_MACOS_ICON="$RUNNER_TEMP/Whodis.icns" \
             -DWHODIS_VERSION="$version" \
             -DWHODIS_BUNDLE_VERSION="$bundle_version" \
             -DBUILD_TESTING=ON
           cmake --build build-gui --parallel
-          QT_QPA_PLATFORM=offscreen ctest --test-dir build-gui --output-on-failure
+          ctest --test-dir build-gui --output-on-failure
           app=$(find build-gui/bin -maxdepth 1 -name '*.app' -print -quit)
           test -n "$app"
-          mv "$app" build-gui/bin/Whodis.app
+          if [[ "$app" != build-gui/bin/Whodis.app ]]; then mv "$app" build-gui/bin/Whodis.app; fi
           app=build-gui/bin/Whodis.app
           mkdir -p "$app/Contents/Helpers" "$app/Contents/Resources"
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go -C v2 build -trimpath \
-            -ldflags="-s -w -X main.version=$version -X github.com/Alex9001/whodis/v2.version=$version" -o /tmp/whodis-engine-amd64 ./cmd/whodis-gui-engine
+            -ldflags="-s -w -X main.version=$version -X github.com/Alex9001/whodis/v2.version=$version" -o "$RUNNER_TEMP/whodis-engine-amd64" ./cmd/whodis-gui-engine
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C v2 build -trimpath \
-            -ldflags="-s -w -X main.version=$version -X github.com/Alex9001/whodis/v2.version=$version" -o /tmp/whodis-engine-arm64 ./cmd/whodis-gui-engine
-          lipo -create /tmp/whodis-engine-amd64 /tmp/whodis-engine-arm64 \
+            -ldflags="-s -w -X main.version=$version -X github.com/Alex9001/whodis/v2.version=$version" -o "$RUNNER_TEMP/whodis-engine-arm64" ./cmd/whodis-gui-engine
+          lipo -create "$RUNNER_TEMP/whodis-engine-amd64" "$RUNNER_TEMP/whodis-engine-arm64" \
             -output "$app/Contents/Helpers/whodis-gui-engine"
-          cp LICENSE README.md desktop/packaging/THIRD_PARTY_NOTICES.md "$app/Contents/Resources/"
-          scripts/collect-qt-licenses.sh "$app/Contents/Resources/Qt-Licenses"
-          scripts/collect-go-licenses.sh "$app/Contents/Resources/Go-Licenses"
-          test -f "$app/Contents/Resources/Qt-Licenses/LGPL-3.0-only.txt"
-          test -f "$app/Contents/Resources/Qt-Licenses/GPL-3.0-only.txt"
-          macdeployqt "$app" -always-overwrite
+          executable=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+          lipo "$app/Contents/MacOS/$executable" -verify_arch x86_64 arm64
+          lipo "$app/Contents/Helpers/whodis-gui-engine" -verify_arch x86_64 arm64
+          resources="$app/Contents/Resources"
+          cp LICENSE README.md desktop/packaging/THIRD_PARTY_NOTICES.md desktop/packaging/Unicode-3.0.txt "$resources/"
+          scripts/collect-go-licenses.sh "$resources/Go-Licenses"
+          test -s "$resources/THIRD_PARTY_NOTICES.md"
+          test -s "$resources/Unicode-3.0.txt"
+          test -s "$resources/Go-Licenses/MODULES.txt"
           mkdir -p release-assets
           syft "dir:$app" \
             --output "spdx-json=release-assets/whodis-gui_macos_universal.sbom.json"
           jq --exit-status '.packages | length >= 10' \
             release-assets/whodis-gui_macos_universal.sbom.json
           grep -qi whodis release-assets/whodis-gui_macos_universal.sbom.json
-          test -d "$app/Contents/Frameworks/QtCore.framework"
           hdiutil create -volname Whodis -srcfolder "$app" -ov -format UDZO \
             "release-assets/whodis-gui_macos_universal.dmg"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -307,10 +288,10 @@ jobs:
         with:
           name: whodis-gui-linux-amd64
           path: candidates
-      - name: Install runtime tools without a Qt SDK
+      - name: Install AppImage runtime tools and fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth libfuse2 libxcb-cursor0 libxkbcommon-x11-0 libgl1 libegl1 libopengl0 zsync binutils libc-bin xdotool imagemagick
+          sudo apt-get install -y xvfb xauth libfuse2 fonts-dejavu-core libxcb1 libxkbcommon0 zsync binutils libc-bin xdotool imagemagick
       - name: Validate exact AppImage and update sidecar
         shell: bash
         run: |
@@ -322,6 +303,7 @@ jobs:
           case "$version" in *-*) channel="v$version" ;; esac
           python3 scripts/check-appimage-update.py "$image" --expected-channel \
             "gh-releases-zsync|masterhej|whodis|$channel|whodis-gui-*-x86_64.AppImage.zsync"
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 60 "$image" --headless-audit
           xvfb-run -a python3 scripts/check-linux-appimage.py "$image" \
             --evidence build/linux-evidence
       - if: always()
@@ -374,7 +356,7 @@ jobs:
       - name: Install upstream worker dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y sudo imagemagick libasound2-dev pulseaudio-utils alsa-utils alsa-oss libjack0 desktop-file-utils xmlstarlet xsel xterm xvfb icewm x11-utils x11-apps netpbm xdotool libgl1-mesa-dri libgl1-mesa-dev mesa-utils libosmesa6 libsdl1.2-dev libsdl2-2.0-0 fonts-wqy-microhei libfile-mimeinfo-perl tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-ara tesseract-ocr-rus tesseract-ocr-ell libfuse2 stalonetray
+          sudo apt-get install -y sudo imagemagick libasound2-dev pulseaudio-utils alsa-utils alsa-oss libjack0 desktop-file-utils xmlstarlet xsel xterm xvfb icewm x11-utils x11-apps netpbm xdotool libgl1-mesa-dri libgl1-mesa-dev mesa-utils libosmesa6 libsdl1.2-dev libsdl2-2.0-0 fonts-dejavu-core fonts-wqy-microhei libfile-mimeinfo-perl tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-ara tesseract-ocr-rus tesseract-ocr-ell libfuse2 stalonetray
           cd catalog
           bash code/fetch-deps.sh
           cp -a deps/. .

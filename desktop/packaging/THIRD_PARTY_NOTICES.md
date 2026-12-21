@@ -1,20 +1,14 @@
 # Third-party notices
 
-Whodis GUI uses Qt 6 Core, Gui, and Widgets. Qt is available under multiple
-licenses; the official Whodis desktop builds use the GNU Lesser General Public
-License version 3 option. Whodis links to the Qt shared libraries and does not
-modify Qt.
+Whodis GUI is built with Nuski (Copyright 2026 Cyber System Technologies LLC).
+Nuski is separately licensed under its own terms. Whodis remains under the MIT
+License. Using or distributing Whodis does not grant separate license rights
+to Nuski.
 
-The distributed Windows, macOS, and AppImage packages include a `Qt-Licenses`
-directory containing the GNU LGPL 3.0 and GPL 3.0 license texts.
-The Arch package uses the system Qt libraries and their notices under
-`/usr/share/licenses/qt6-base`.
-
-Whodis source code and build instructions are available at
-<https://github.com/masterhej/whodis>. Qt source code is available from
-<https://download.qt.io/archive/qt/>. The packaged Qt shared libraries may be
-replaced with an interface-compatible build for debugging modifications, as
-permitted by the LGPL.
+Nuski incorporates derived Unicode/CLDR data tables, including normalization
+and case-mapping tables derived from the Unicode 16.0.0 Character Database
+(UCD), © 2024 Unicode, Inc. These tables are covered by the Unicode License
+v3. The full notice is bundled in `Unicode-3.0.txt`.
 
 The Whodis engine also incorporates Go libraries under permissive
 licenses: miekg/dns and the Go extended libraries (BSD), quic-go and qpack

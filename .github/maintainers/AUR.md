@@ -4,7 +4,7 @@ The source-package templates and automation are ready for two independent AUR
 packages:
 
 - `whodis` installs the small CLI for workstations and servers.
-- `whodis-gui` installs the Qt desktop app and its private engine. It does not
+- `whodis-gui` installs the Nuski desktop app and its private engine. It does not
   depend on the CLI package.
 
 If new AUR account registration is unavailable, wait for it to reopen rather
@@ -24,7 +24,7 @@ application is MIT licensed; `packaging/aur/LICENSE` and
 - CLI install: `/usr/bin/whodis`
 - GUI install: `/usr/bin/whodis-gui`, private engine under
   `/usr/libexec/whodis/`, desktop entry, and icon
-- GUI dependency: `qt6-base`
+- GUI runtime dependencies are `gcc-libs` and `glibc`.
 - Package target: the newest stable GitHub release
 
 ## 1. Register the account and key
@@ -77,7 +77,14 @@ If another person has created either package, stop and use the AUR ownership or
 adoption process instead of pushing over their work.
 
 Run the remaining steps from a clean upstream checkout on Arch Linux with
-`base-devel`, `git`, `go`, `cmake`, `ninja`, `qt6-base`, and `namcap` installed.
+`base-devel`, `git`, `go`, `cmake`, `ninja`, and `namcap` installed. The GUI
+package declares `ttf-dejavu` in `checkdepends` so Nuski can find a TrueType
+font when tests run in a clean chroot.
+
+The GUI package fetches Nuski as a separate Git source. Keep the commit in
+both templates in sync with the desktop CMake pin. After `makepkg` fetches
+the sources and `prepare()` downloads Go modules, `build()` uses the local
+`${srcdir}/nuski` checkout to build the C++20 static libraries offline.
 
 ## 3. Clone and render both packages
 
@@ -168,12 +175,15 @@ git clone https://aur.archlinux.org/whodis-gui.git "$whodis_gui_aur_check"
   makepkg --syncdeps --cleanbuild --install
   test "$(command -v whodis-gui)" = /usr/bin/whodis-gui
   test -x /usr/libexec/whodis/whodis-gui-engine
-  QT_QPA_PLATFORM=offscreen timeout 5 whodis-gui || test "$?" -eq 124
+  test -s /usr/share/licenses/whodis-gui/THIRD_PARTY_NOTICES.md
+  test -s /usr/share/licenses/whodis-gui/Unicode-3.0.txt
+  test -s /usr/share/licenses/whodis-gui/Go-Licenses/MODULES.txt
+  whodis-gui --headless-audit
 )
 ```
 
-The CLI version must equal `$release_version`. The offscreen GUI must remain
-running until `timeout` stops it rather than fail during startup.
+The CLI version must equal `$release_version`. The GUI audit must exit
+successfully without a display.
 
 ## 7. Enable automatic updates
 
